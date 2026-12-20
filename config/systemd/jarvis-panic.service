@@ -1,0 +1,16 @@
+[Unit]
+Description=Jarvis Apex Hardware Override Daemon (Esc x 2 Panic + Physical Mouse Auto-Yield)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_skydive.human_override
+Restart=on-failure
+RestartSec=2
+CPUAffinity=12-15
+Nice=-5
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target

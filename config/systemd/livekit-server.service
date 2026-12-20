@@ -1,0 +1,14 @@
+[Unit]
+Description=Jarvis Apex LiveKit Media Server (:7880)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/md/.local/bin/livekit-server --config /home/md/Projects/jarvis-apex/config/livekit.yaml
+Restart=always
+RestartSec=3
+CPUAffinity=12-15
+Nice=-5
+
+[Install]
+WantedBy=default.target

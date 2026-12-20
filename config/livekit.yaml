@@ -1,0 +1,14 @@
+port: 7880
+bind_addresses:
+  - 127.0.0.1
+  - 100.114.72.57
+rtc:
+  use_external_ip: false
+  node_ip: 100.114.72.57
+  port_range_start: 50000
+  port_range_end: 50100
+  tcp_port: 7881
+keys:
+  jarvis: "a74863317829cdfc06d57e4b6d9207ecdfe58ed55ee30d6f"
+logging:
+  level: info

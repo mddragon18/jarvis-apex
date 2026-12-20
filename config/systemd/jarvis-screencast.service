@@ -1,0 +1,16 @@
+[Unit]
+Description=Jarvis Apex Freshest-Frame ScreenCast Ring (/dev/shm/jarvis_latest.jpg)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_skydive.screencast_ring
+Restart=on-failure
+RestartSec=2
+CPUAffinity=12-15
+Nice=5
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

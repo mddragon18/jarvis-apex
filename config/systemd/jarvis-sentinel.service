@@ -1,0 +1,18 @@
+[Unit]
+Description=Jarvis Apex Ambient Sentinel & Event Bus (CPUs 12-15, 0 LLM Idle)
+After=network-online.target pipewire.service jarvis-edge.service jarvis-hud.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+EnvironmentFile=-/home/md/.local/share/jarvis/livekit.env
+Environment="MALLOC_ARENA_MAX=2"
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_brain.sentinel
+Restart=on-failure
+RestartSec=3
+CPUAffinity=12-15
+Nice=5
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

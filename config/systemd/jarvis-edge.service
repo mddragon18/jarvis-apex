@@ -1,0 +1,18 @@
+[Unit]
+Description=Jarvis Apex Local Edge Wake Daemon (serpent -> :8650)
+After=pipewire.service jarvis-arbiter.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+EnvironmentFile=-/home/md/.local/share/jarvis/livekit.env
+Environment="MALLOC_ARENA_MAX=2"
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_audio.wake_arbiter --edge --device-id serpent --arbiter-url http://127.0.0.1:8650
+Restart=on-failure
+RestartSec=2
+CPUAffinity=12-15
+Nice=-5
+MemoryMax=1800M
+
+[Install]
+WantedBy=default.target

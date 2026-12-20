@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "md.jarvis-hud",
+  "name": "Jarvis Apex HUD",
+  "version": "1.0.0",
+  "author": "md",
+  "description": "Click-through WlrLayer.Overlay HUD for Jarvis Apex: Guidance Mode callout rings, Ghost Cursor, and Dynamic Island.",
+  "kinds": [
+    "overlay"
+  ],
+  "entryPoints": {
+    "shell": "shell.qml"
+  }
+}

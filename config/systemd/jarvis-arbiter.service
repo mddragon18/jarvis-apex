@@ -1,0 +1,17 @@
+[Unit]
+Description=Jarvis Apex 100ms Multi-Device Wake Arbiter (:8650)
+After=network-online.target livekit-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+EnvironmentFile=/home/md/.local/share/jarvis/livekit.env
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_audio.wake_arbiter --host 0.0.0.0 --port 8650
+Restart=on-failure
+RestartSec=2
+CPUAffinity=12-15
+Nice=-5
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

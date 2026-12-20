@@ -1,0 +1,127 @@
+model:
+  default: qwen4-35b-a3b-gsq-rco-iq3_s
+  provider: strata
+  base_url: http://127.0.0.1:8080/v1
+  supports_vision: false
+  api_key: strata-local
+
+compression:
+  enabled: false
+
+auxiliary:
+  title_generation:
+    enabled: false
+
+providers:
+  strata:
+    api: http://127.0.0.1:8080/v1
+    name: Strata
+    default_model: qwen4-35b-a3b-gsq-rco-iq3_s
+    api_key: strata-local
+    models:
+      - qwen4-35b-a3b-gsq-rco-iq3_s
+
+platform_toolsets:
+  api_server:
+    - terminal
+    - mcp-jarvis_apex
+  cli:
+    - terminal
+    - mcp-jarvis_apex
+
+tools:
+  tool_search:
+    enabled: "off"
+    defer: []
+  connectors:
+    enabled: false
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+  provider: ""
+  mnemosyne:
+    tools:
+      - mnemosyne_remember
+      - mnemosyne_recall
+      - mnemosyne_forget
+
+plugins:
+  enabled:
+    - hermes-mnemosyne
+  disabled:
+    - google
+    - herdr-agent-state
+    - hermes-mobile-app-connector
+    - qqbot
+    - weixin
+    - rea
+  entries:
+    hermes-mnemosyne:
+      allow_tool_override: false
+
+mcp_servers:
+  jarvis_apex:
+    command: /home/md/Projects/jarvis-apex/.venv/bin/python
+    args:
+      - -m
+      - jarvis_skydive.mcp_server
+    enabled: true
+
+agent:
+  max_turns: 40
+  verbose: false
+  reasoning_effort: low
+  personalities: {}
+
+terminal:
+  backend: local
+  cwd: /home/md
+  timeout: 120
+  home_mode: auto
+
+prompt_caching:
+  cache_ttl: 5m
+
+display:
+  compact: true
+  personality: none
+  busy_input_mode: interrupt
+  bell_on_complete: false
+  show_reasoning: false
+  streaming: true
+  interim_assistant_messages: false
+  tool_progress: false
+  cleanup_progress: true
+  long_running_notifications: false
+  busy_ack_detail: false
+  timestamps: false
+  in_app_tips: false
+  in_app_tours: false
+  platforms:
+    api_server:
+      streaming: false
+      tool_progress: false
+      show_reasoning: false
+      interim_assistant_messages: false
+      cleanup_progress: true
+      long_running_notifications: false
+      busy_ack_detail: false
+
+approvals:
+  mode: "off"
+  destructive_slash_confirm: false
+
+streaming:
+  enabled: true
+
+database:
+  journal_mode: wal
+
+timezone: Asia/Kolkata
+_config_version: 57
+_default_plugins_installed:
+  - google
+  - hermes-mobile-app-connector
+  - qqbot
+  - weixin

@@ -1,0 +1,17 @@
+[Unit]
+Description=Jarvis Apex LiveKit Voice Agent Worker
+After=livekit-server.service hermes-gateway.service
+Wants=livekit-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/md/Projects/jarvis-apex
+EnvironmentFile=/home/md/.local/share/jarvis/livekit.env
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_brain.livekit_worker start
+Restart=always
+RestartSec=3
+CPUAffinity=12-15
+Nice=-5
+
+[Install]
+WantedBy=default.target

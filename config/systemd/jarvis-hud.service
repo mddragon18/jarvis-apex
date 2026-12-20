@@ -1,0 +1,15 @@
+[Unit]
+Description=Jarvis Apex Quickshell Click-Through Overlay HUD (WlrLayer.Overlay)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/quickshell -n -p /home/md/.config/omarchy/plugins/md.jarvis-hud
+Restart=on-failure
+RestartSec=2
+CPUAffinity=12-15
+Nice=-5
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target
