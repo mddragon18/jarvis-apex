@@ -375,22 +375,26 @@ class PreRollRingBuffer:
 # ---- Offline `hey_jarvis` ONNX Wake Word Engine (CPU, 0 MiB VRAM) ----
 
 class WakeWordEngine:
-    """Runs openWakeWord `hey_jarvis_v0.1.onnx` locally on CPU (1280-sample / 80ms frames)."""
+    """Runs openWakeWord `hey_june.onnx` (fallback `hey_jarvis_v0.1.onnx`) locally on CPU (0 MiB VRAM)."""
 
     def __init__(self, model_dir: Path = WAKE_MODEL_DIR, threshold: float = 0.5) -> None:
         self.model_dir = model_dir
         self.threshold = threshold
         self._model = None
+        self.model_name = "none"
 
-        hey_path = model_dir / "hey_jarvis_v0.1.onnx"
+        june_path = model_dir / "hey_june.onnx"
+        jarvis_path = model_dir / "hey_jarvis_v0.1.onnx"
+        wake_path = june_path if june_path.exists() else jarvis_path
         mel_path = model_dir / "melspectrogram.onnx"
         emb_path = model_dir / "embedding_model.onnx"
-        if hey_path.exists():
+        if wake_path.exists():
+            self.model_name = wake_path.name
             import onnxruntime as ort
             from openwakeword.model import Model
 
             kwargs = {
-                "wakeword_models": [str(hey_path)],
+                "wakeword_models": [str(wake_path)],
                 "inference_framework": "onnx",
             }
             if mel_path.exists():

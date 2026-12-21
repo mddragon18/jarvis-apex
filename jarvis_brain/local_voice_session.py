@@ -732,6 +732,7 @@ class LocalVoiceTurnEngine:
         forced_push_to_wake: bool = False,
         source_device: Optional[str] = None,
         audio_sink_cb: Optional[Callable[[bytes], Any]] = None,
+        event_sink_cb: Optional[Callable[[dict], Any]] = None,
         pre_transcript: Optional[str] = None,
         pre_conf: float = 0.92,
         voiced_ms: float = 0.0,
@@ -770,6 +771,7 @@ class LocalVoiceTurnEngine:
             forced_push_to_wake=forced_push_to_wake,
             in_followup=in_followup,
             audio_sink_cb=audio_sink_cb,
+            event_sink_cb=event_sink_cb,
             already_cleaned=False,
             voiced_ms=voiced_ms,
         )
@@ -783,16 +785,27 @@ class LocalVoiceTurnEngine:
         forced_push_to_wake: bool = False,
         in_followup: bool = False,
         audio_sink_cb: Optional[Callable[[bytes], Any]] = None,
+        event_sink_cb: Optional[Callable[[dict], Any]] = None,
         already_cleaned: bool = False,
         voiced_ms: float = 0.0,
     ) -> bool:
         cleaned = raw_text.strip() if already_cleaned else clean_transcript(raw_text)
 
+        async def _emit_event(payload: dict) -> None:
+            if event_sink_cb is not None:
+                try:
+                    await event_sink_cb(payload)
+                except Exception:
+                    pass
+
         if not cleaned or is_noise_artifact(cleaned, voiced_ms):
             if in_followup:
                 return True
             send_hud({"type": "island", "active": False, "mode": "idle", "text": ""})
+            await _emit_event({"phase": "done"})
             return False
+
+        await _emit_event({"phase": "thinking", "transcript": cleaned})
 
         norm = normalize_utterance(cleaned)
 
@@ -826,6 +839,7 @@ class LocalVoiceTurnEngine:
         if norm in _DISMISS_PHRASES or (is_halt_utterance(norm) and norm not in ("no", "nope", "nah")):
             self.play_earcon("dismiss")
             send_hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
+            await _emit_event({"phase": "done"})
             return False
 
         # Tier-0 Deterministic Reflex Router (<15ms)
@@ -842,12 +856,23 @@ class LocalVoiceTurnEngine:
 
             label = _friendly_reflex_label(rx_exec.action)
             send_hud({"type": "island", "active": True, "mode": "done", "text": label, "auto_hide_ms": 2200})
+            await _emit_event({
+                "phase": "speaking",
+                "tool": f"serpent → {rx_exec.action}",
+                "reply": rx_exec.note or label,
+            })
 
             ack_pcm = self.earcons.get(rx_exec.ack_key) or self.phonon.micro_acks.get(rx_exec.ack_key) or self.earcons["tick"]
             if audio_sink_cb is not None:
                 await audio_sink_cb(ack_pcm)
             else:
                 self.play_earcon(rx_exec.ack_key)
+
+            await _emit_event({
+                "phase": "done",
+                "tool": f"serpent → {rx_exec.action}",
+                "reply": rx_exec.note or label,
+            })
 
             if rx_exec.note:
                 sid = self.current_session_id()
@@ -865,6 +890,7 @@ class LocalVoiceTurnEngine:
         send_hud({"type": "island", "active": True, "mode": "thinking", "text": cleaned[:52]})
 
         local_audio_enqueued = False
+        sent_speaking_event = False
 
         async def _emit_audio(
             pcm24: bytes,
@@ -873,12 +899,15 @@ class LocalVoiceTurnEngine:
             on_progress: Optional[Callable[[int], None]] = None,
             pipeline: bool = True,
         ) -> bool:
-            nonlocal local_audio_enqueued
+            nonlocal local_audio_enqueued, sent_speaking_event
             if self.quiet_mode:
                 if on_progress is not None and text_len > 0:
                     on_progress(text_len)
                 return True
             if audio_sink_cb is not None:
+                if not sent_speaking_event:
+                    sent_speaking_event = True
+                    await _emit_event({"phase": "speaking"})
                 await audio_sink_cb(pcm24)
                 if on_progress is not None and text_len > 0:
                     on_progress(text_len)
@@ -1118,6 +1147,9 @@ class LocalVoiceTurnEngine:
                     self.play_earcon("tick")
                 send_hud({"type": "island", "active": True, "mode": "done", "text": "Done", "auto_hide_ms": 2200})
 
+            if audio_sink_cb is not None:
+                await _emit_event({"phase": "done", "reply": reply_text})
+
             return _panic_ts() <= panic_before
         except asyncio.CancelledError:
             self.adapter.reset_active_run_state()
@@ -1126,6 +1158,7 @@ class LocalVoiceTurnEngine:
             print(f"[jarvis-voice:{source_device}] Hermes turn error: {exc}", flush=True)
             self.play_earcon("error")
             send_hud({"type": "island", "active": True, "mode": "halted", "text": "Error", "auto_hide_ms": 2000})
+            await _emit_event({"phase": "done", "reply": ""})
             return False
         finally:
             if self._active_turn_gen == my_gen:
@@ -1151,23 +1184,72 @@ class LocalVoiceTurnEngine:
             audio_src = rtc.AudioSource(self.phonon.sample_rate, 1)
             local_track = rtc.LocalAudioTrack.create_audio_track("jarvis-tts", audio_src)
             disconnected = asyncio.Event()
+            turn_lock = asyncio.Lock()
+            tts_lock = asyncio.Lock()
+            active_consumers: dict[str, asyncio.Task] = {}
+
+            async def _publish_event(payload: dict) -> None:
+                if disconnected.is_set():
+                    return
+                try:
+                    data = json.dumps(payload).encode("utf-8")
+                    await room.local_participant.publish_data(data, reliable=True)
+                except Exception:
+                    pass
 
             async def _publish_pcm24(pcm24: bytes) -> None:
+                if disconnected.is_set() or not pcm24:
+                    return
                 frame_samples = 480
                 frame_bytes = frame_samples * 2
-                for off in range(0, len(pcm24), frame_bytes):
-                    seg = pcm24[off : off + frame_bytes]
-                    if len(seg) < frame_bytes:
-                        seg = seg + b"\x00" * (frame_bytes - len(seg))
-                    frame = rtc.AudioFrame(
-                        data=seg,
-                        sample_rate=self.phonon.sample_rate,
-                        num_channels=1,
-                        samples_per_channel=frame_samples,
-                    )
-                    await audio_src.capture_frame(frame)
+                async with tts_lock:
+                    for off in range(0, len(pcm24), frame_bytes):
+                        if disconnected.is_set():
+                            return
+                        seg = pcm24[off : off + frame_bytes]
+                        if len(seg) < frame_bytes:
+                            seg = seg + b"\x00" * (frame_bytes - len(seg))
+                        frame = rtc.AudioFrame(
+                            data=seg,
+                            sample_rate=self.phonon.sample_rate,
+                            num_channels=1,
+                            samples_per_channel=frame_samples,
+                        )
+                        try:
+                            await audio_src.capture_frame(frame)
+                        except Exception as exc:
+                            print(f"[jarvis-lk-bridge] audio capture stopped: {exc}", flush=True)
+                            return
+
+            async def _run_remote_turn(
+                utterance: bytes,
+                participant_id: str,
+                v_ms: float,
+                fast_stt: Any,
+            ) -> None:
+                async with turn_lock:
+                    try:
+                        final_res = await asyncio.to_thread(fast_stt.transcribe_pcm16, utterance, 16000)
+                        raw_final = (final_res.text or "").strip()
+                        cleaned_final = clean_transcript(raw_final)
+                        if cleaned_final:
+                            await _publish_event({"phase": "thinking", "transcript": cleaned_final})
+                        await self.handle_utterance(
+                            utterance,
+                            forced_push_to_wake=False,
+                            source_device=participant_id,
+                            audio_sink_cb=_publish_pcm24,
+                            event_sink_cb=_publish_event,
+                            pre_transcript=raw_final,
+                            pre_conf=final_res.confidence,
+                            voiced_ms=v_ms,
+                        )
+                    except Exception as exc:
+                        print(f"[jarvis-lk-bridge] remote turn error ({participant_id}): {exc}", flush=True)
+                        await _publish_event({"phase": "done"})
 
             async def _consume_remote_audio(track: rtc.Track, participant_id: str) -> None:
+                fast_stt = self.stt._get_fallback() if hasattr(self.stt, "_get_fallback") else self.stt
                 stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
                 remote_vad = SileroVAD()
                 buf = bytearray()
@@ -1175,8 +1257,38 @@ class LocalVoiceTurnEngine:
                 in_speech = False
                 silence_frames = 0
                 voiced_frames = 0
+                frames_since_partial = 0
+                partial_running = False
+                last_partial = ""
+
+                async def _emit_partial(snap: bytes) -> None:
+                    nonlocal partial_running, last_partial
+                    partial_running = True
+                    try:
+                        res = await asyncio.to_thread(fast_stt.transcribe_pcm16, snap, 16000)
+                        partial = clean_transcript((res.text or "").strip())
+                        if partial and partial != last_partial and not turn_lock.locked() and not disconnected.is_set():
+                            last_partial = partial
+                            await _publish_event({"phase": "listening", "transcript": partial})
+                    except Exception:
+                        pass
+                    finally:
+                        partial_running = False
+
                 try:
                     async for ev in stream:
+                        if disconnected.is_set():
+                            break
+                        if turn_lock.locked():
+                            # Ignore echo/duplicates while June is transcribing/thinking/speaking
+                            buf.clear()
+                            speech_chunks.clear()
+                            in_speech = False
+                            silence_frames = 0
+                            voiced_frames = 0
+                            frames_since_partial = 0
+                            last_partial = ""
+                            continue
                         buf.extend(bytes(ev.frame.data))
                         while len(buf) >= VAD_FRAME_BYTES:
                             chunk = bytes(buf[:VAD_FRAME_BYTES])
@@ -1186,7 +1298,17 @@ class LocalVoiceTurnEngine:
                                 in_speech = True
                                 silence_frames = 0
                                 voiced_frames += 1
+                                frames_since_partial += 1
                                 speech_chunks.append(chunk)
+                                if (
+                                    voiced_frames >= 6
+                                    and frames_since_partial >= 10
+                                    and not partial_running
+                                    and not turn_lock.locked()
+                                ):
+                                    frames_since_partial = 0
+                                    snap = b"".join(speech_chunks)
+                                    asyncio.create_task(_emit_partial(snap))
                             elif in_speech:
                                 speech_chunks.append(chunk)
                                 silence_frames += 1
@@ -1197,26 +1319,40 @@ class LocalVoiceTurnEngine:
                                     in_speech = False
                                     silence_frames = 0
                                     voiced_frames = 0
-                                    if len(utterance) >= 16000:  # >= 0.5 s
-                                        asyncio.create_task(
-                                            self.handle_utterance(
-                                                utterance,
-                                                forced_push_to_wake=False,
-                                                source_device=participant_id,
-                                                audio_sink_cb=_publish_pcm24,
-                                                voiced_ms=v_ms,
-                                            )
-                                        )
+                                    frames_since_partial = 0
+                                    last_partial = ""
+                                    if len(utterance) >= 16000 and not turn_lock.locked():  # >= 0.5 s
+                                        asyncio.create_task(_run_remote_turn(utterance, participant_id, v_ms, fast_stt))
+                except asyncio.CancelledError:
+                    pass
                 except Exception as exc:
                     print(f"[jarvis-lk-bridge] remote track ended ({participant_id}): {exc}", flush=True)
+                finally:
+                    if active_consumers.get(participant_id) is asyncio.current_task():
+                        active_consumers.pop(participant_id, None)
 
             @room.on("track_subscribed")
             def _on_track_subscribed(track, publication, participant):
                 if track.kind == rtc.TrackKind.KIND_AUDIO:
-                    asyncio.create_task(_consume_remote_audio(track, participant.identity or "remote"))
+                    pid = participant.identity or "remote"
+                    prev = active_consumers.pop(pid, None)
+                    if prev is not None and not prev.done():
+                        prev.cancel()
+                    active_consumers[pid] = asyncio.create_task(_consume_remote_audio(track, pid))
+
+            @room.on("participant_disconnected")
+            def _on_participant_disconnected(participant):
+                pid = participant.identity or "remote"
+                prev = active_consumers.pop(pid, None)
+                if prev is not None and not prev.done():
+                    prev.cancel()
 
             @room.on("disconnected")
             def _on_disconnected(*_args):
+                for task in list(active_consumers.values()):
+                    if not task.done():
+                        task.cancel()
+                active_consumers.clear()
                 disconnected.set()
 
             try:
