@@ -294,6 +294,34 @@ class ReflexRouter:
                     _run_wtype(["-k", "BackSpace"])
             return ReflexResult(True, "desktop:key", "tick", (time.perf_counter() - t0) * 1000.0)
 
+        # Tier-0 instant single-app launch ("open vs code", "launch opencode desktop gui") — ONLY when resolved to a real app
+        m_open_app = re.match(r"^(?:open|launch)\s+(?:my\s+|the\s+)?([a-z0-9][a-z0-9\s._-]{1,32})$", norm)
+        if m_open_app and not any(
+            k in f" {norm} "
+            for k in (
+                " and ", " then ", " in ", " on ", " to ", " tab", " file", " folder",
+                " url", " site", " link", " new ", " youtube", " http", " com", " org", " net", " io",
+            )
+        ):
+            app_q = m_open_app.group(1).strip()
+            if app_q and len(app_q.split()) <= 4:
+                try:
+                    from jarvis_skydive.desktop_actions import launch_app, resolve_app_launch
+
+                    resolved = resolve_app_launch(app_q)
+                except Exception:
+                    resolved = None
+                if resolved and resolved.get("resolved_cmd"):
+                    if not dry_run:
+                        launch_app(app_q)
+                    return ReflexResult(
+                        True,
+                        f"app:launch:{app_q}",
+                        "done",
+                        (time.perf_counter() - t0) * 1000.0,
+                        note=f"[Tier-0 launched app: {resolved.get('resolved_cmd')}]",
+                    )
+
         # Compound Command Guardrail: never intercept multi-step utterances
         # (e.g. "switch to workspace 1 and play the video") — always route to Hermes /p/jarvis.
         if _is_compound_command(norm):
@@ -464,28 +492,6 @@ class ReflexRouter:
                         "done",
                         (time.perf_counter() - t0) * 1000.0,
                         note=f"[Tier-0 closed window: {win.get('class') or target}]",
-                    )
-
-        # Tier-0 instant single-app launch ("open vs code", "launch opencode desktop gui") — ONLY when resolved to a real app
-        m_open_app = re.match(r"^(?:open|launch)\s+(?:my\s+|the\s+)?([a-z0-9][a-z0-9\s._-]{1,32})$", norm)
-        if m_open_app and not any(k in f" {norm} " for k in (" and ", " then ", " in ", " on ", " to ", " tab", " file", " folder", " url", " site", " link", " new ", " youtube", " http", " com", " org", " net", " io")):
-            app_q = m_open_app.group(1).strip()
-            if app_q and len(app_q.split()) <= 4:
-                try:
-                    from jarvis_skydive.desktop_actions import launch_app, resolve_app_launch
-
-                    resolved = resolve_app_launch(app_q)
-                except Exception:
-                    resolved = None
-                if resolved and resolved.get("resolved_cmd"):
-                    if not dry_run:
-                        launch_app(app_q)
-                    return ReflexResult(
-                        True,
-                        f"app:launch:{app_q}",
-                        "done",
-                        (time.perf_counter() - t0) * 1000.0,
-                        note=f"[Tier-0 launched app: {resolved.get('resolved_cmd')}]",
                     )
 
         # Tier-0 Personal Voice Routines & Demonstrational Semantic Flow Recorder
