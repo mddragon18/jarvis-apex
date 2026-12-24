@@ -75,6 +75,10 @@ public:
         if (state_ == DeviceState::SPEAKING && st != DeviceState::SPEAKING) {
             echo_tail_until_ = now + 0.45;
         }
+        if (st != state_) {
+            state_entered_at_ = now;
+            barge_in_consec_ = 0;
+        }
         state_ = st;
         if (st == DeviceState::FOLLOWUP && followup_ms > 0) {
             followup_until_ = now + static_cast<double>(followup_ms) / 1000.0;
@@ -140,18 +144,27 @@ public:
             return;
         }
 
-        // Barge-in during SPEAKING (WebRTC AEC3 cancels June's playback so human speech shines through)
-        if (!capturing_ && state_ == DeviceState::SPEAKING) {
-            preamp_.frozen = true;  // never let playback audio corrupt mic preamp gain
-            if (aec_.enabled() || has_external_aec_.load(std::memory_order_relaxed)) {
+        // Barge-in during SPEAKING or PROCESSING (thinking/tools):
+        //   - SPEAKING: armed immediately (WebRTC AEC3 cancels June's playback)
+        //   - PROCESSING: armed after 0.45s post-EOU grace so trailing breath never self-cancels
+        if (!capturing_ && (state_ == DeviceState::SPEAKING || state_ == DeviceState::PROCESSING)) {
+            const bool is_speaking = (state_ == DeviceState::SPEAKING);
+            if (is_speaking) {
+                preamp_.frozen = true;  // never let playback audio corrupt mic preamp gain
+            }
+            const bool can_barge = !is_speaking
+                ? ((now - state_entered_at_) >= 0.45)
+                : (aec_.enabled() || has_external_aec_.load(std::memory_order_relaxed));
+            if (can_barge) {
                 // Adaptive SNR threshold above room floor (e.g. -63.8 + 14 = -49.8 dBFS for desk MEMS mic)
                 const float min_raw_db = std::clamp(preamp_.ambient_dbfs() + 14.0f, -50.0f, -34.0f);
+                const int need_frames = is_speaking ? kBargeInConsecFrames : (kBargeInConsecFrames + 1);
                 if (vad_conf >= 0.70f && raw_db >= min_raw_db && pre_db >= -28.0f) {
-                    if (++barge_in_consec_ >= kBargeInConsecFrames) {
+                    if (++barge_in_consec_ >= need_frames) {
                         barge_in_consec_ = 0;
-                        std::cerr << "[june-audio] BARGE_IN raw_db=" << raw_db
-                                  << " pre_db=" << pre_db << " min_raw=" << min_raw_db
-                                  << " vad=" << vad_conf << "\n";
+                        std::cerr << "[june-audio] BARGE_IN(" << (is_speaking ? "speaking" : "thinking")
+                                  << ") raw_db=" << raw_db << " pre_db=" << pre_db
+                                  << " min_raw=" << min_raw_db << " vad=" << vad_conf << "\n";
                         if (on_abort_playback_) on_abort_playback_(12);
                         BargeInPayload bp{raw_db, vad_conf};
                         send_event_(MsgType::EVT_BARGE_IN, 0, &bp, sizeof(bp));
@@ -438,6 +451,8 @@ private:
         }
 
         state_ = DeviceState::PROCESSING;
+        state_entered_at_ = clock_now();
+        barge_in_consec_ = 0;
         emit_turn_complete(0, voiced, prob, st_ms, forced, followup, reason);
     }
 
@@ -556,6 +571,7 @@ private:
     double                   wake_cooldown_until_{0.0};
     double                   echo_tail_until_{0.0};
     double                   followup_until_{0.0};
+    double                   state_entered_at_{0.0};
     int                      waveform_tick_{0};
 
     std::unordered_map<uint16_t, PhoneSession> phone_sessions_;
