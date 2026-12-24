@@ -220,6 +220,7 @@ class HermesLLMProcessor(FrameProcessor):
                 biometric_sim=1.0,
                 stt_conf=conf,
             )
+            quiet_here = self.quiet_mode and not is_remote
             if reflex_res is not None and reflex_res.matched:
                 reply = _friendly_reflex_label(reflex_res.action)
                 self._hud(
@@ -235,7 +236,7 @@ class HermesLLMProcessor(FrameProcessor):
                 await self._emit_device_phase(device_id, {"phase": "speaking", "reply": reply, "transcript": clean})
                 await self.push_frame(TurnOutputMetaFrame(device_id=device_id, turn_id=turn_id, keep_followup=True, final_text=reply))
                 await self.push_frame(LLMFullResponseStartFrame())
-                if not self.quiet_mode:
+                if not quiet_here:
                     await self.push_frame(LLMTextFrame(text=reply))
                 await self.push_frame(LLMFullResponseEndFrame())
                 return
@@ -305,7 +306,7 @@ class HermesLLMProcessor(FrameProcessor):
                         )
                         await self.push_frame(LLMFullResponseStartFrame())
 
-                    if not self.quiet_mode and not card_offload:
+                    if not quiet_here and not card_offload:
                         await self.push_frame(LLMTextFrame(text=ev.text))
                     continue
 
@@ -363,7 +364,7 @@ class HermesLLMProcessor(FrameProcessor):
                         )
                     )
                     await self.push_frame(LLMFullResponseStartFrame())
-                    if lead and not self.quiet_mode:
+                    if lead and not quiet_here:
                         await self.push_frame(LLMTextFrame(text=lead))
                     streamed_started = True
             else:
@@ -388,7 +389,7 @@ class HermesLLMProcessor(FrameProcessor):
                         )
                     )
                     await self.push_frame(LLMFullResponseStartFrame())
-                    if not self.quiet_mode:
+                    if not quiet_here:
                         await self.push_frame(LLMTextFrame(text=clean_reply))
                     streamed_started = True
 

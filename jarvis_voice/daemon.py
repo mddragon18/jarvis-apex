@@ -37,7 +37,7 @@ from pipecat.pipeline.task import PipelineParams, PipelineTask
 from jarvis_audio.pipewire_duck import PipeWireDucker, watch_default_sink_changes
 from jarvis_audio.vocab_bias import collect_dynamic_keyterms
 from jarvis_skydive.human_override import send_hud
-from jarvis_voice.helpers import select_pipewire_capture_node
+from jarvis_voice.helpers import is_headphone_sink_active, select_pipewire_capture_node
 from jarvis_voice.native_audio_client import (
     DEFAULT_AUDIO_SOCK,
     BargeInEvent,
@@ -100,6 +100,14 @@ class JarvisVoiceDaemon:
         node_name, has_ext_aec = select_pipewire_capture_node()
         self._node_name = node_name
         self._has_ext_aec = has_ext_aec
+        self._earbuds_only_speech = os.environ.get("JARVIS_EARBUDS_ONLY_SPEECH", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self._manual_quiet_mode = False
+        self._headphones_connected = is_headphone_sink_active()
 
         # Native C++20 june-audio IPC client + PipeWire/AEC3-backed player
         self.audio = NativeAudioClient(
@@ -128,6 +136,7 @@ class JarvisVoiceDaemon:
             on_hud_event=send_hud,
             on_play_earcon=self.sink.play_earcon,
         )
+        self._sync_quiet_mode(notify_hud=False)
 
         def _on_interim(dev: str, text: str) -> None:
             send_hud({"type": "island", "active": True, "mode": "listening", "text": text, "user_text": text})
@@ -191,10 +200,23 @@ class JarvisVoiceDaemon:
     # ------------------------------------------------------------------
     # Native C++20 june-audio Upstream Event Handlers
     # ------------------------------------------------------------------
+    def _sync_quiet_mode(self, *, notify_hud: bool = True) -> None:
+        effective_quiet = self._manual_quiet_mode or (self._earbuds_only_speech and not self._headphones_connected)
+        changed = self.llm.quiet_mode != effective_quiet
+        self.llm.quiet_mode = effective_quiet
+        if changed:
+            print(
+                f"[jarvis-voice:audio] desktop_quiet={effective_quiet} "
+                f"(headphones={self._headphones_connected}, manual={self._manual_quiet_mode})",
+                flush=True,
+            )
+            if notify_hud:
+                send_hud({"type": "status_meta", "quiet_mode": effective_quiet})
+
     async def _on_native_wake(self, ev: WakeEvent) -> None:
         if not self.lock.acquire(self.device_id, state="listening", force=ev.forced or ev.followup):
             return
-        if not ev.followup:
+        if not ev.followup and not self.llm.quiet_mode:
             self.sink.play_earcon("wake")
         asyncio.create_task(self.ducker.duck())
         send_hud({"type": "island", "active": True, "mode": "listening", "text": "Listening", "followup_ms": 0})
@@ -427,8 +449,8 @@ class JarvisVoiceDaemon:
 
             if "toggle_quiet" in msg:
                 val = msg.get("toggle_quiet")
-                self.llm.quiet_mode = (not self.llm.quiet_mode) if val is None else bool(val)
-                send_hud({"type": "status_meta", "quiet_mode": self.llm.quiet_mode})
+                self._manual_quiet_mode = (not self._manual_quiet_mode) if val is None else bool(val)
+                self._sync_quiet_mode(notify_hud=True)
                 await _reply({"ok": True, "quiet_mode": self.llm.quiet_mode})
                 return
 
@@ -502,6 +524,12 @@ class JarvisVoiceDaemon:
         if self.audio.connected:
             await self.audio.set_capture_node(new_node, new_ext_aec)
 
+    async def _on_headphone_change(self, connected: bool) -> None:
+        self._headphones_connected = connected
+        self._sync_quiet_mode(notify_hud=True)
+        if not connected and self._earbuds_only_speech:
+            await self.audio.abort_playback(12)
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -541,7 +569,11 @@ class JarvisVoiceDaemon:
             asyncio.create_task(self.runner.run(self.task), name="pipecat-pipeline"),
             asyncio.create_task(self._vocab_refresh_loop(), name="vocab-refresh"),
             asyncio.create_task(
-                watch_default_sink_changes(self._on_sink_change, stop_event=self._stop_event),
+                watch_default_sink_changes(
+                    self._on_sink_change,
+                    stop_event=self._stop_event,
+                    on_headphone_change=self._on_headphone_change,
+                ),
                 name="sink-hotswap",
             ),
         ]

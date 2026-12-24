@@ -282,23 +282,55 @@ async def _probe_default_sink(cmd_runner: CmdRunner = _default_cmd_runner) -> tu
     return select_capture_node_from_inspect(out)
 
 
+_HEADPHONE_SINK_MARKERS = (
+    "bluez_output",
+    "headphone",
+    "headset",
+    "earbud",
+    "buds",
+    "airpods",
+    "wh-1000",
+    "wf-1000",
+    "tws",
+)
+
+
+def is_headphone_sink_from_inspect(inspect_out: str) -> bool:
+    """Return True when the default PipeWire sink is Bluetooth earbuds/headphones/headset."""
+    low = (inspect_out or "").lower()
+    return any(m in low for m in _HEADPHONE_SINK_MARKERS)
+
+
+async def _probe_default_sink_full() -> tuple[str, bool, bool]:
+    rc, out = await _default_cmd_runner(["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"])
+    if rc != 0:
+        return USBC_MIC_NODE, False, False
+    node, ext_aec = select_capture_node_from_inspect(out)
+    return node, ext_aec, is_headphone_sink_from_inspect(out)
+
+
 async def watch_default_sink_changes(
     callback: Callable[[str, bool], Awaitable[None]],
     stop_event: asyncio.Event,
     *,
+    on_headphone_change: Callable[[bool], Awaitable[None]] | None = None,
     poll_interval_s: float = 2.0,
 ) -> None:
     """Watch `pactl subscribe` for sink/server changes (with 2s wpctl fallback poll)
-    and invoke `callback(capture_node, using_aec)` ONLY when KEF vs non-KEF flips.
+    and notify on capture-node/AEC switches AND headphone/earbuds connect/disconnect.
     """
-    last_state = await _probe_default_sink()
+    last_node, last_aec, last_hp = await _probe_default_sink_full()
 
     async def _maybe_notify() -> None:
-        nonlocal last_state
-        new_state = await _probe_default_sink()
-        if new_state != last_state:
-            last_state = new_state
-            await callback(new_state[0], new_state[1])
+        nonlocal last_node, last_aec, last_hp
+        new_node, new_aec, new_hp = await _probe_default_sink_full()
+        if (new_node, new_aec) != (last_node, last_aec):
+            last_node, last_aec = new_node, new_aec
+            await callback(new_node, new_aec)
+        if new_hp != last_hp:
+            last_hp = new_hp
+            if on_headphone_change is not None:
+                await on_headphone_change(new_hp)
 
     while not stop_event.is_set():
         proc: asyncio.subprocess.Process | None = None

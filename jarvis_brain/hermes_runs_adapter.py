@@ -17,9 +17,9 @@ import httpx
 HERMES_BASE = "http://127.0.0.1:8642"
 STRATA_BASE = "http://127.0.0.1:8080/v1"
 STRATA_HEALTH_TIMEOUT_S = 0.35
-SESSION_IDLE_RESET_SEC = 20 * 60  # 20 min
-SESSION_MAX_TURNS = 8  # Keep voice sessions comfortably inside Strata's 16k VRAM KV-resident budget
-CAPSULE_MAX_TOKENS = 120
+SESSION_IDLE_RESET_SEC = 5 * 60  # Rotate cleanly after 5 min idle (keeps VRAM KV fresh without mid-chat amnesia)
+SESSION_MAX_TURNS = 14
+CAPSULE_MAX_TOKENS = 220
 SYSTEM_PROMPT_STATIC = True  # Invariant: never mutate system prompt; continuity lives in user turn 1 only.
 VOICE_CHANNEL_INSTRUCTIONS = (
     "Voice & HUD channel mode: this turn arrived over live desktop/phone audio and will be spoken aloud via TTS. "
@@ -47,6 +47,9 @@ ACTIVE_RUN_FILE = Path("/run/user/1000/jarvis/active_run.json")
 _HALT_WORDS = frozenset({"stop", "cancel", "wait", "halt", "shut up", "quiet", "never mind", "nevermind"})
 _HALT_ALLOWED_TOKENS = frozenset(
     {
+        "hey",
+        "june",
+        "jarvis",
         "stop",
         "cancel",
         "halt",
@@ -141,8 +144,8 @@ def build_continuity_capsule(
     parts: list[str] = []
     recent = list(exchanges or [])[-3:]
     for u_q, a_r in recent:
-        u_clean = " ".join(str(u_q or "").split())[:64]
-        a_clean = " ".join(str(a_r or "").split())[:80]
+        u_clean = " ".join(str(u_q or "").split())[:220]
+        a_clean = " ".join(str(a_r or "").split())[:160]
         if u_clean or a_clean:
             parts.append(f"U:{u_clean} -> J:{a_clean}" if a_clean else f"U:{u_clean}")
 
