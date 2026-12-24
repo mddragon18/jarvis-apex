@@ -220,23 +220,34 @@ async def _perceive_cdp(active_win: dict) -> list[UIElement]:
       const chromeTop = Math.max(0, window.outerHeight - window.innerHeight);
       const chromeLeft = Math.max(0, window.outerWidth - window.innerWidth);
       const items = [];
-      for (const el of document.querySelectorAll(sel)) {
-        const r = el.getBoundingClientRect();
-        if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > window.innerHeight) continue;
-        const st = getComputedStyle(el);
-        if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) < 0.05) continue;
-        const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '').trim().slice(0, 64);
-        if (!label && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') continue;
-        items.push({
-          role: el.getAttribute('role') || el.tagName.toLowerCase(),
-          label: label || el.tagName.toLowerCase(),
-          cx: Math.round(r.left + r.width / 2),
-          cy: Math.round(r.top + r.height / 2),
-          w: Math.round(r.width),
-          h: Math.round(r.height)
-        });
-        if (items.length >= 120) break;
-      }
+      const seen = new Set();
+      const collect = (root) => {
+        if (!root || items.length >= 160) return;
+        for (const el of root.querySelectorAll(sel)) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          const r = el.getBoundingClientRect();
+          if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > window.innerHeight) continue;
+          const st = getComputedStyle(el);
+          if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) < 0.05) continue;
+          const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '').trim().slice(0, 64);
+          if (!label && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && !el.isContentEditable) continue;
+          items.push({
+            role: el.getAttribute('role') || el.tagName.toLowerCase(),
+            label: label || el.tagName.toLowerCase(),
+            cx: Math.round(r.left + r.width / 2),
+            cy: Math.round(r.top + r.height / 2),
+            w: Math.round(r.width),
+            h: Math.round(r.height)
+          });
+          if (items.length >= 160) return;
+        }
+        for (const node of root.querySelectorAll('*')) {
+          if (node.shadowRoot) collect(node.shadowRoot);
+          if (items.length >= 160) return;
+        }
+      };
+      collect(document);
       return { chromeTop, chromeLeft, items };
     })()
     """
