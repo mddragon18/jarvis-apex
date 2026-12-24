@@ -231,7 +231,10 @@ class JarvisVoiceDaemon:
                     "grant": granted,
                     "device_id": dev,
                     "winner": dev if granted else (self.lock.owner or dev),
-                    "ws_url": f"ws://100.114.72.57:{self.ws_port}/ws/voice",
+                    "ws_url": os.environ.get(
+                        "JARVIS_PUBLIC_WS_URL",
+                        f"ws://127.0.0.1:{self.ws_port}/ws/voice",
+                    ),
                 }
             )
 
