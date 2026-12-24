@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-import cv2
 import httpx
 import numpy as np
 
@@ -183,6 +182,8 @@ def extract_patch(
     x2 = max(x1 + 1, min(iw, cx + hw))
     y2 = max(y1 + 1, min(ih, cy + hh))
 
+    import cv2
+
     patch = image[y1:y2, x1:x2]
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
     thumb = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -196,6 +197,8 @@ def _load_frame(
     *,
     force_fresh: bool = False,
 ) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+    import cv2
+
     eff_meta = dict(meta) if meta is not None else (read_latest_meta() or {})
     if frame_path is not None:
         img = cv2.imread(str(frame_path))

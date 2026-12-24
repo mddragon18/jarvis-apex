@@ -75,6 +75,10 @@ def _friendly_tool_label(raw_name: str) -> str:
 def _friendly_reflex_label(action: str) -> str:
     if action.startswith("hypr:workspace:"):
         return f"Workspace {action.split(':')[-1]}"
+    if action.startswith("app:launch:"):
+        return f"Opened {action.split(':', 2)[-1]}"
+    if action.startswith("app:close:"):
+        return f"Closed {action.split(':', 2)[-1]}"
     labels = {
         "media:pause": "Paused",
         "media:play": "Playing",

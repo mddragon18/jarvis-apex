@@ -580,6 +580,15 @@ class AudioSinkProcessor(FrameProcessor):
         self._cur_device_id = device_id
         self._cur_keep_followup = True
         self._cur_final_text = ""
+        self._finish_task: Optional[asyncio.Task] = None
+        self._finish_gen: int = 0
+
+    def _cancel_finish_task(self) -> None:
+        self._finish_gen += 1
+        t = self._finish_task
+        self._finish_task = None
+        if t is not None and not t.done():
+            t.cancel()
 
     def play_earcon(self, name: str) -> None:
         pcm = self._earcons.get(name)
@@ -604,6 +613,7 @@ class AudioSinkProcessor(FrameProcessor):
             return
 
         if isinstance(frame, InterruptionFrame):
+            self._cancel_finish_task()
             self.player.abort()
             ch = self._lock.get_channel(self._cur_device_id)
             if ch is not None:
@@ -615,6 +625,7 @@ class AudioSinkProcessor(FrameProcessor):
             return
 
         if isinstance(frame, (CancelFrame, EndFrame)):
+            self._cancel_finish_task()
             self.player.abort()
             await self.push_frame(frame, direction)
             return
@@ -633,42 +644,54 @@ class AudioSinkProcessor(FrameProcessor):
             return
 
         if isinstance(frame, LLMFullResponseEndFrame):
+            self._cancel_finish_task()
+            gen = self._finish_gen
             dev = self._cur_device_id
-            if not self._lock.is_remote(dev):
-                await self.player.wait_idle()
-
-            if self._cur_keep_followup and self._followup_sec > 0.0:
-                self._lock.set_state(dev, "followup", followup_sec=self._followup_sec)
-                f_ms = int(self._followup_sec * 1000)
-                if self._lock.is_remote(dev):
-                    ch = self._lock.get_channel(dev)
-                    if ch is not None:
-                        try:
-                            await ch.send_json({"phase": "followup", "followup_ms": f_ms, "reply": self._cur_final_text})
-                        except Exception:
-                            pass
-                else:
-                    self._hud(
-                        {
-                            "type": "island",
-                            "active": True,
-                            "mode": "followup",
-                            "text": self._cur_final_text or "Ready",
-                            "followup_ms": f_ms,
-                        }
-                    )
-            else:
-                self._lock.release(dev)
-                if self._lock.is_remote(dev):
-                    ch = self._lock.get_channel(dev)
-                    if ch is not None:
-                        try:
-                            await ch.send_json({"phase": "done", "reply": self._cur_final_text, "followup_ms": 0})
-                        except Exception:
-                            pass
-                else:
-                    self._hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
+            keep_followup = self._cur_keep_followup
+            final_text = self._cur_final_text
             self._cur_final_text = ""
+
+            async def _complete_after_drain() -> None:
+                try:
+                    if not self._lock.is_remote(dev):
+                        await self.player.wait_idle()
+                    if gen != self._finish_gen:
+                        return
+                    if keep_followup and self._followup_sec > 0.0:
+                        self._lock.set_state(dev, "followup", followup_sec=self._followup_sec)
+                        f_ms = int(self._followup_sec * 1000)
+                        if self._lock.is_remote(dev):
+                            ch = self._lock.get_channel(dev)
+                            if ch is not None:
+                                try:
+                                    await ch.send_json({"phase": "followup", "followup_ms": f_ms, "reply": final_text})
+                                except Exception:
+                                    pass
+                        else:
+                            self._hud(
+                                {
+                                    "type": "island",
+                                    "active": True,
+                                    "mode": "followup",
+                                    "text": final_text or "Ready",
+                                    "followup_ms": f_ms,
+                                }
+                            )
+                    else:
+                        self._lock.release(dev)
+                        if self._lock.is_remote(dev):
+                            ch = self._lock.get_channel(dev)
+                            if ch is not None:
+                                try:
+                                    await ch.send_json({"phase": "done", "reply": final_text, "followup_ms": 0})
+                                except Exception:
+                                    pass
+                        else:
+                            self._hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
+                except asyncio.CancelledError:
+                    return
+
+            self._finish_task = asyncio.create_task(_complete_after_drain(), name="audio-sink-drain")
             await self.push_frame(frame, direction)
             return
 

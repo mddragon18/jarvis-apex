@@ -239,6 +239,7 @@ class JarvisVoiceDaemon:
 
     async def _on_native_barge_in(self, ev: BargeInEvent) -> None:
         print(f"[jarvis-voice:{self.device_id}] BARGE-IN raw={ev.raw_db:.1f}dB vad={ev.vad_conf:.2f}", flush=True)
+        await self.audio.abort_playback(12)
         await self.task.queue_frame(InterruptionFrame())
 
     def _on_native_waveform(self, level: float) -> None:

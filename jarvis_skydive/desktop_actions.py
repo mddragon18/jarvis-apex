@@ -801,11 +801,11 @@ def launch_app(app: str, workspace: int = 0) -> dict[str, Any]:
         expr = f"hl.dsp.exec_cmd({json.dumps(cmd)})"
     reply = _hypr_dispatch(expr)
 
-    # Briefly verify whether a new window appeared (or single-instance app was already open elsewhere)
+    # Briefly verify whether a new window appeared (up to ~1.9s, early-exiting immediately on spawn)
     spawned: Optional[dict[str, Any]] = None
     after_clients = before_clients
     if reply == "ok":
-        for _ in range(8):
+        for _ in range(16):
             time.sleep(0.12)
             after_clients = _safe_clients_list()
             new_wins = [
@@ -1421,7 +1421,17 @@ async def desktop_act(
                 "error": f"No window found matching {(query or label)!r}" if (query or label) else "No active window found",
             }
         addr = str(target["address"])
-        reply = _hypr_dispatch(f"closewindow address:{addr}")
+        try:
+            _hypr_dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+            await asyncio.sleep(0.04)
+            reply = _hypr_dispatch("hl.dsp.window.close()")
+        except Exception as exc:
+            return {
+                "ok": False,
+                "verified_change": False,
+                "action": "close_window",
+                "error": f"Failed to close window {addr}: {exc}",
+            }
         await asyncio.sleep(0.15)
         try:
             remaining = _hypr_json("clients")

@@ -94,7 +94,11 @@ int main(int argc, char** argv) {
             if (ipc) ipc->send_event(t, ch, data, len);
         };
 
-        engine = std::make_unique<june::TurnEngine>(vad, wake, smart_turn, preamp, aec, ambient_ring, send_evt);
+        auto abort_play = [&](uint16_t fade_ms) {
+            if (pw) pw->abort_playback(fade_ms);
+        };
+
+        engine = std::make_unique<june::TurnEngine>(vad, wake, smart_turn, preamp, aec, ambient_ring, send_evt, abort_play);
         engine->set_external_aec(no_aec);
 
         pw = std::make_unique<june::PipeWireDuplex>(

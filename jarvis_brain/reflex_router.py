@@ -431,6 +431,63 @@ class ReflexRouter:
                 _run_bg(["hyprctl", "dispatch", "hl.dsp.window.close()"])
             return ReflexResult(True, "hypr:close_window", "done", (time.perf_counter() - t0) * 1000.0)
 
+        # Tier-0 instant single-app close ("close vs code", "close brave") — ONLY when a real window matches
+        m_close_app = re.match(r"^close\s+(?:the\s+)?([a-z0-9][a-z0-9\s._-]{1,28}?)(?:\s+window|\s+app)?$", norm)
+        if m_close_app and not _is_compound_command(norm):
+            target = m_close_app.group(1).strip()
+            if not any(w in target.split() for w in ("tab", "tabs", "it", "that", "this", "all", "everything", "panel", "card")):
+                try:
+                    from jarvis_skydive.desktop_actions import find_matching_window
+
+                    win = find_matching_window(target)
+                except Exception:
+                    win = None
+                if win and win.get("address"):
+                    addr = str(win["address"])
+                    if not dry_run:
+                        subprocess.run(
+                            ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=1.0,
+                        )
+                        time.sleep(0.04)
+                        subprocess.run(
+                            ["hyprctl", "dispatch", "hl.dsp.window.close()"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=1.0,
+                        )
+                    return ReflexResult(
+                        True,
+                        f"app:close:{target}",
+                        "done",
+                        (time.perf_counter() - t0) * 1000.0,
+                        note=f"[Tier-0 closed window: {win.get('class') or target}]",
+                    )
+
+        # Tier-0 instant single-app launch ("open vs code", "launch opencode desktop gui") — ONLY when resolved to a real app
+        m_open_app = re.match(r"^(?:open|launch)\s+(?:my\s+|the\s+)?([a-z0-9][a-z0-9\s._-]{1,32})$", norm)
+        if m_open_app and not any(k in f" {norm} " for k in (" and ", " then ", " in ", " on ", " to ", " tab", " file", " folder", " url", " site", " link", " new ", " youtube", " http", " com", " org", " net", " io")):
+            app_q = m_open_app.group(1).strip()
+            if app_q and len(app_q.split()) <= 4:
+                try:
+                    from jarvis_skydive.desktop_actions import launch_app, resolve_app_launch
+
+                    resolved = resolve_app_launch(app_q)
+                except Exception:
+                    resolved = None
+                if resolved and resolved.get("resolved_cmd"):
+                    if not dry_run:
+                        launch_app(app_q)
+                    return ReflexResult(
+                        True,
+                        f"app:launch:{app_q}",
+                        "done",
+                        (time.perf_counter() - t0) * 1000.0,
+                        note=f"[Tier-0 launched app: {resolved.get('resolved_cmd')}]",
+                    )
+
         # Tier-0 Personal Voice Routines & Demonstrational Semantic Flow Recorder
         m_save_rt = re.match(r"^save\s+(?:this\s+)?(?:setup|layout|mode)\s+as\s+(.+)$", norm)
         if m_save_rt:

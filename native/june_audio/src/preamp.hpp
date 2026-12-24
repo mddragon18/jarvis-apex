@@ -52,6 +52,9 @@ public:
             if (auto g = parse_json_number(body, "recommended_gain")) {
                 seed_gain = *g;
             }
+            if (auto amb = parse_json_number(body, "ambient_median_dbfs")) {
+                ambient_dbfs_ = *amb;
+            }
         } else {
             seed_gain = std::pow(10.0f, (target_dbfs_ - seed_speech_dbfs) / 20.0f);
         }
@@ -106,6 +109,7 @@ public:
     }
 
     float gain() const noexcept { return gain_; }
+    float ambient_dbfs() const noexcept { return ambient_dbfs_; }
     void  set_gain(float g) noexcept { gain_ = std::clamp(g, min_gain_, max_gain_); }
 
     bool frozen{false};

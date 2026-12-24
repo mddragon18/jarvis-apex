@@ -25,14 +25,14 @@ namespace june {
 
 class TurnEngine {
 public:
-    using SendEventFn = std::function<void(MsgType type, uint16_t channel_id, const void* data, uint32_t len)>;
+    using SendEventFn     = std::function<void(MsgType type, uint16_t channel_id, const void* data, uint32_t len)>;
+    using AbortPlaybackFn = std::function<void(uint16_t fade_ms)>;
 
     static constexpr int   kSampleRate            = 16000;
     static constexpr int   kFrameSamples          = 512;    // 32 ms @ 16 kHz
     static constexpr int   kOwwChunkSamples       = 1280;   // 80 ms @ 16 kHz
     static constexpr float kWakeThreshold         = 0.50f;
-    static constexpr float kBargeInMinRawDb       = -32.0f;
-    static constexpr int   kBargeInConsecFrames   = 9;      // 288 ms sustained speech
+    static constexpr int   kBargeInConsecFrames   = 6;      // 192 ms sustained human speech
     static constexpr float kSmartTurnCheckSilMs   = 224.0f;
     static constexpr float kSmartTurnRecheckMs    = 320.0f;
     static constexpr float kStopSecsMs            = 2200.0f;
@@ -46,14 +46,16 @@ public:
         DeskMicPreAmp& preamp,
         WebRtcAecEngine& aec,
         AmbientPcmRing& ambient_ring,
-        SendEventFn send_event)
+        SendEventFn send_event,
+        AbortPlaybackFn on_abort_playback = nullptr)
         : vad_(vad),
           wake_(wake),
           smart_turn_(smart_turn),
           preamp_(preamp),
           aec_(aec),
           ambient_ring_(ambient_ring),
-          send_event_(std::move(send_event)) {
+          send_event_(std::move(send_event)),
+          on_abort_playback_(std::move(on_abort_playback)) {
         st_worker_ = std::thread(&TurnEngine::smart_turn_worker_loop, this);
     }
 
@@ -140,10 +142,17 @@ public:
 
         // Barge-in during SPEAKING (WebRTC AEC3 cancels June's playback so human speech shines through)
         if (!capturing_ && state_ == DeviceState::SPEAKING) {
+            preamp_.frozen = true;  // never let playback audio corrupt mic preamp gain
             if (aec_.enabled() || has_external_aec_.load(std::memory_order_relaxed)) {
-                if (vad_conf >= 0.72f && raw_db >= kBargeInMinRawDb) {
+                // Adaptive SNR threshold above room floor (e.g. -63.8 + 14 = -49.8 dBFS for desk MEMS mic)
+                const float min_raw_db = std::clamp(preamp_.ambient_dbfs() + 14.0f, -50.0f, -34.0f);
+                if (vad_conf >= 0.70f && raw_db >= min_raw_db && pre_db >= -28.0f) {
                     if (++barge_in_consec_ >= kBargeInConsecFrames) {
                         barge_in_consec_ = 0;
+                        std::cerr << "[june-audio] BARGE_IN raw_db=" << raw_db
+                                  << " pre_db=" << pre_db << " min_raw=" << min_raw_db
+                                  << " vad=" << vad_conf << "\n";
+                        if (on_abort_playback_) on_abort_playback_(12);
                         BargeInPayload bp{raw_db, vad_conf};
                         send_event_(MsgType::EVT_BARGE_IN, 0, &bp, sizeof(bp));
                         begin_desktop_capture_locked(/*forced=*/false, /*followup=*/true, 1.0f, raw_db);
@@ -153,8 +162,6 @@ public:
                     barge_in_consec_ = 0;
                 }
             } else {
-                // Non-AEC fallback guard
-                preamp_.frozen = true;
                 oww_accum_.clear();
                 barge_in_consec_ = 0;
             }
@@ -526,6 +533,7 @@ private:
     WebRtcAecEngine&         aec_;
     AmbientPcmRing&          ambient_ring_;
     SendEventFn              send_event_;
+    AbortPlaybackFn          on_abort_playback_;
 
     std::mutex               mu_;
     DeviceState              state_{DeviceState::IDLE};

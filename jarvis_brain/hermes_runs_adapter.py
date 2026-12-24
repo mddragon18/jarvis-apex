@@ -18,18 +18,20 @@ HERMES_BASE = "http://127.0.0.1:8642"
 STRATA_BASE = "http://127.0.0.1:8080/v1"
 STRATA_HEALTH_TIMEOUT_S = 0.35
 SESSION_IDLE_RESET_SEC = 20 * 60  # 20 min
-SESSION_MAX_TURNS = 16
+SESSION_MAX_TURNS = 8  # Keep voice sessions comfortably inside Strata's 16k VRAM KV-resident budget
 CAPSULE_MAX_TOKENS = 120
 SYSTEM_PROMPT_STATIC = True  # Invariant: never mutate system prompt; continuity lives in user turn 1 only.
 VOICE_CHANNEL_INSTRUCTIONS = (
     "Voice & HUD channel mode: this turn arrived over live desktop/phone audio and will be spoken aloud via TTS. "
     "Reply as yourself (June) in 1-2 crisp, natural spoken sentences unless asked for depth. "
+    "Act decisively on step 1 with minimal internal reasoning for simple actions — execute directly, and only re-check if a tool returns `ok: false`. "
     "Never read raw pixel coordinates, URLs, or long lists aloud — put structured details, lists, links, or code into `mcp__jarvis_apex__jarvis_hud_card`. "
     "For Hyprland workspaces/windows, launching apps, desktop clicks/typing/closing, screen vision/OCR, media control, HUD cards, and exact-second timers, "
     "ALWAYS call `mcp__jarvis_apex__jarvis_*` via `tool_call` with exact parameter names: "
     "`jarvis_live_status(kind: 'workspaces'|'media'|'tabs'|'downloads'|'system')` (use `kind='workspaces'` to list all Hyprland workspaces & open apps in <10ms!), "
     "`jarvis_switch_workspace(workspace: int)`, `jarvis_move_window(workspace: int, window_query?: str, follow?: bool)`, "
-    "`jarvis_launch_app(app: str, workspace?: int)`, `jarvis_desktop_act(action: 'click'|'key'|'type'|'close_window'|'play_media', query?: str, keys?: str, text?: str)`, "
+    "`jarvis_launch_app(app: str, workspace?: int)` (call directly — it resolves `.desktop` files, `PATH`, and aliases internally; NEVER inspect `.desktop` files, skills, or run `terminal` first!), "
+    "`jarvis_desktop_act(action: 'click'|'key'|'type'|'close_window'|'play_media', query?: str, keys?: str, text?: str)` (call `close_window` directly to close apps/windows), "
     "`jarvis_perceive(scope?, find?)`, `jarvis_see_screen(question?, scope?: 'active'|'screen')`, "
     "`jarvis_hud_card(title, body, code?)`, `jarvis_media_control(action?)`, "
     "`jarvis_remind(action, when?, text?)`, `jarvis_escalate_task(title, body, workspace?)` — NEVER run raw `hyprctl` commands in `terminal`. "

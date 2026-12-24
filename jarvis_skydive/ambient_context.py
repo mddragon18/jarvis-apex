@@ -140,11 +140,16 @@ async def _hypr_json_async(subcmd: str, *, timeout_s: float = 0.08) -> Any:
 async def _wl_paste(primary: bool, *, timeout_s: float = 0.08, max_chars: int = 160) -> str:
     if not shutil.which("wl-paste"):
         return ""
-    cmd = ["wl-paste", "--no-newline"]
+    # Explicitly request UTF-8 plain text so binary PNG screenshots on the clipboard never pollute LLM prompts
+    base = ["wl-paste", "--no-newline"]
     if primary:
-        cmd.insert(1, "--primary")
-    raw = await _run_cmd(cmd, timeout_s=timeout_s)
+        base.insert(1, "--primary")
+    raw = await _run_cmd([*base, "--type", "text/plain;charset=utf-8"], timeout_s=timeout_s)
+    if raw is None:
+        raw = await _run_cmd([*base, "--type", "text/plain"], timeout_s=timeout_s)
     if not raw:
+        return ""
+    if "\x00" in raw or "\ufffd" in raw[:64] or raw[:12].lstrip().startswith("PNG"):
         return ""
     return redact_secrets(raw)[:max_chars].strip()
 
