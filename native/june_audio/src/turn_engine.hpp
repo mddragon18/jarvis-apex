@@ -109,10 +109,23 @@ public:
         state_ = DeviceState::IDLE;
     }
 
+    // Acoustic sink mode sent by Python brain on startup & PipeWire sink hot-swap:
+    //   0 = headphones/earbuds (zero speaker echo, whisper-sensitive barge-in)
+    //   1 = wired speakers with external PipeWire AEC (jarvis_aec_source)
+    //   2 = open / Bluetooth A2DP speaker (~200-300ms BT latency exceeds real-time AEC3)
+    void set_sink_mode(uint8_t mode) {
+        sink_mode_.store(mode, std::memory_order_relaxed);
+        has_external_aec_.store(mode == 1, std::memory_order_relaxed);
+        // Disable internal AEC3 when PipeWire already supplies external AEC (mode 1)
+        aec_.set_enabled(mode != 1);
+    }
+
+    uint8_t sink_mode() const noexcept {
+        return sink_mode_.load(std::memory_order_relaxed);
+    }
+
     void set_external_aec(bool has_external_aec) {
-        has_external_aec_.store(has_external_aec, std::memory_order_relaxed);
-        // Use built-in WebRTC AEC3 whenever PipeWire is NOT already supplying an AEC node
-        aec_.set_enabled(!has_external_aec);
+        set_sink_mode(has_external_aec ? 1 : 0);
     }
 
     // ---- Desktop 32ms (512-sample) frame entry point (called from DSP thread) ----
@@ -145,24 +158,35 @@ public:
         }
 
         // Barge-in during SPEAKING or PROCESSING (thinking/tools):
-        //   - SPEAKING: armed immediately (WebRTC AEC3 cancels June's playback)
-        //   - PROCESSING: armed after 0.45s post-EOU grace so trailing breath never self-cancels
+        //   - Earbuds/Headphones (mode 0): whisper-sensitive barge-in (zero acoustic echo)
+        //   - Wired External AEC (mode 1): adaptive room-floor barge-in
+        //   - Open / BT A2DP Speaker (mode 2): 200-300ms wireless latency bypasses real-time AEC3,
+        //     so require clear near-field human speech (>=-30 dBFS raw / >=-14 dBFS pre) during SPEAKING
+        //     while keeping normal voice barge-in during PROCESSING (when speaker is silent).
         if (!capturing_ && (state_ == DeviceState::SPEAKING || state_ == DeviceState::PROCESSING)) {
             const bool is_speaking = (state_ == DeviceState::SPEAKING);
+            const uint8_t smode = sink_mode_.load(std::memory_order_relaxed);
             if (is_speaking) {
                 preamp_.frozen = true;  // never let playback audio corrupt mic preamp gain
             }
             const bool can_barge = !is_speaking
                 ? ((now - state_entered_at_) >= 0.45)
-                : (aec_.enabled() || has_external_aec_.load(std::memory_order_relaxed));
+                : (smode == 0 || smode == 1 || smode == 2);
             if (can_barge) {
-                // Adaptive SNR threshold above room floor (e.g. -63.8 + 14 = -49.8 dBFS for desk MEMS mic)
-                const float min_raw_db = std::clamp(preamp_.ambient_dbfs() + 14.0f, -50.0f, -34.0f);
-                const int need_frames = is_speaking ? kBargeInConsecFrames : (kBargeInConsecFrames + 1);
-                if (vad_conf >= 0.70f && raw_db >= min_raw_db && pre_db >= -28.0f) {
+                float min_raw_db = std::clamp(preamp_.ambient_dbfs() + 14.0f, -50.0f, -34.0f);
+                float min_pre_db = -28.0f;
+                int need_frames  = is_speaking ? kBargeInConsecFrames : (kBargeInConsecFrames + 1);
+                if (is_speaking && smode == 2) {
+                    // Reject BT speaker bleed (~-41 dBFS) while still allowing near-field voice (~-21..-26 dBFS)
+                    min_raw_db  = -30.0f;
+                    min_pre_db  = -14.0f;
+                    need_frames = 7;  // 224 ms
+                }
+                if (vad_conf >= 0.72f && raw_db >= min_raw_db && pre_db >= min_pre_db) {
                     if (++barge_in_consec_ >= need_frames) {
                         barge_in_consec_ = 0;
                         std::cerr << "[june-audio] BARGE_IN(" << (is_speaking ? "speaking" : "thinking")
+                                  << ",mode=" << static_cast<int>(smode)
                                   << ") raw_db=" << raw_db << " pre_db=" << pre_db
                                   << " min_raw=" << min_raw_db << " vad=" << vad_conf << "\n";
                         if (on_abort_playback_) on_abort_playback_(12);
@@ -181,10 +205,11 @@ public:
             return;
         }
 
-        // Brief post-TTS echo tail guard only when neither internal nor external AEC is active
-        if (!capturing_ && !aec_.enabled() && !has_external_aec_.load(std::memory_order_relaxed) && now < echo_tail_until_) {
+        // Post-TTS echo-tail guard on open / BT A2DP speakers (absorbs ~300ms wireless tail so follow-up never self-triggers)
+        if (!capturing_ && sink_mode_.load(std::memory_order_relaxed) == 2 && now < echo_tail_until_) {
             preamp_.frozen = true;
             oww_accum_.clear();
+            followup_voiced_consec_ = 0;
             return;
         }
         if (!capturing_) {
@@ -553,6 +578,7 @@ private:
     std::mutex               mu_;
     DeviceState              state_{DeviceState::IDLE};
     std::atomic<bool>        has_external_aec_{false};
+    std::atomic<uint8_t>     sink_mode_{0};
 
     SileroVadState           desktop_vad_state_{};
     std::vector<int16_t>     oww_accum_;

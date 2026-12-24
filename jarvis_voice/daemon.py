@@ -192,8 +192,14 @@ class JarvisVoiceDaemon:
 
             self._followup_expiry_task = loop.create_task(_expire(), name="followup-expiry")
 
+    def _current_sink_mode(self) -> int:
+        # 0 = earbuds/headphones (no speaker echo), 1 = external AEC (KEF), 2 = open / BT speaker
+        if self._has_ext_aec:
+            return 1
+        return 0 if self._headphones_connected else 2
+
     async def _on_native_connected(self) -> None:
-        await self.audio.set_capture_node(self._node_name, self._has_ext_aec)
+        await self.audio.set_capture_node(self._node_name, self._current_sink_mode())
         snap = self.lock.snapshot()
         self._on_lock_change(snap["owner"], snap["state"], snap["followup_remaining_ms"])
 
@@ -522,11 +528,13 @@ class JarvisVoiceDaemon:
         self._node_name = new_node
         self._has_ext_aec = new_ext_aec
         if self.audio.connected:
-            await self.audio.set_capture_node(new_node, new_ext_aec)
+            await self.audio.set_capture_node(new_node, self._current_sink_mode())
 
     async def _on_headphone_change(self, connected: bool) -> None:
         self._headphones_connected = connected
         self._sync_quiet_mode(notify_hud=True)
+        if self.audio.connected:
+            await self.audio.set_capture_node(self._node_name, self._current_sink_mode())
         if not connected and self._earbuds_only_speech:
             await self.audio.abort_playback(12)
 

@@ -138,12 +138,13 @@ int main(int argc, char** argv) {
                     }
                     case june::MsgType::CMD_SET_CAPTURE_NODE:
                         if (len >= 1) {
-                            const bool has_ext_aec = data[0] != 0;
+                            const uint8_t sink_mode = data[0];
                             const std::string node(reinterpret_cast<const char*>(data + 1), len - 1);
-                            engine->set_external_aec(has_ext_aec);
+                            engine->set_sink_mode(sink_mode);
                             pw->set_capture_target(node);
                             std::cerr << "[june-audio] capture target -> " << node
-                                      << " (ext_aec=" << has_ext_aec << ", internal_aec3=" << aec.enabled() << ")\n";
+                                      << " (sink_mode=" << static_cast<int>(sink_mode)
+                                      << ", internal_aec3=" << aec.enabled() << ")\n";
                         }
                         break;
                     case june::MsgType::CMD_PHONE_START: {
@@ -176,6 +177,7 @@ int main(int argc, char** argv) {
                         oss << "{\"ok\":true,\"engine\":\"june-audio-cpp20\",\"ort\":\"" << ort.version()
                             << "\",\"rss_kb\":" << read_rss_kb()
                             << ",\"aec3\":" << (aec.enabled() ? "true" : "false")
+                            << ",\"sink_mode\":" << static_cast<int>(engine->sink_mode())
                             << ",\"preamp_gain\":" << preamp.gain()
                             << ",\"avg_frame_us\":" << engine->avg_frame_us()
                             << ",\"last_smart_turn_ms\":" << engine->last_smart_turn_ms()

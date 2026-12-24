@@ -282,8 +282,8 @@ async def _probe_default_sink(cmd_runner: CmdRunner = _default_cmd_runner) -> tu
     return select_capture_node_from_inspect(out)
 
 
+_SPEAKER_SINK_MARKERS = ("speaker", "soundbar", "boombox", "hdmi", "kef_")
 _HEADPHONE_SINK_MARKERS = (
-    "bluez_output",
     "headphone",
     "headset",
     "earbud",
@@ -296,9 +296,11 @@ _HEADPHONE_SINK_MARKERS = (
 
 
 def is_headphone_sink_from_inspect(inspect_out: str) -> bool:
-    """Return True when the default PipeWire sink is Bluetooth earbuds/headphones/headset."""
+    """Return True when the default PipeWire sink is earbuds/headphones (NOT a BT/wired speaker)."""
     low = (inspect_out or "").lower()
-    return any(m in low for m in _HEADPHONE_SINK_MARKERS)
+    if any(sp in low for sp in _SPEAKER_SINK_MARKERS):
+        return False
+    return ("bluez_output" in low) or any(m in low for m in _HEADPHONE_SINK_MARKERS)
 
 
 async def _probe_default_sink_full() -> tuple[str, bool, bool]:

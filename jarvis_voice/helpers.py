@@ -34,15 +34,17 @@ def select_pipewire_capture_node() -> tuple[str, bool]:
 
 
 def is_headphone_sink_active() -> bool:
-    """Return True if the active default PipeWire audio sink is Bluetooth earbuds/headphones."""
+    """Return True if the active default PipeWire audio sink is earbuds/headphones (not a speaker)."""
     try:
         out = subprocess.check_output(
             ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"], timeout=1.0, text=True
         )
         low = out.lower()
-        return any(
+        if any(sp in low for sp in ("speaker", "soundbar", "boombox", "hdmi", "kef_")):
+            return False
+        return ("bluez_output" in low) or any(
             m in low
-            for m in ("bluez_output", "headphone", "headset", "earbud", "buds", "airpods", "wh-1000", "wf-1000", "tws")
+            for m in ("headphone", "headset", "earbud", "buds", "airpods", "wh-1000", "wf-1000", "tws")
         )
     except Exception:
         return False

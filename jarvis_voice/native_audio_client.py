@@ -190,8 +190,10 @@ class NativeAudioClient:
         except asyncio.TimeoutError:
             self._playback_idle_ev.set()
 
-    async def set_capture_node(self, node_name: str, has_external_aec: bool) -> None:
-        payload = struct.pack("<B", 1 if has_external_aec else 0) + node_name.encode("utf-8")
+    async def set_capture_node(self, node_name: str, sink_mode: int | bool) -> None:
+        # sink_mode: 0=headphones/earbuds, 1=external PipeWire AEC (KEF), 2=open/BT speaker
+        mode_byte = int(sink_mode) if not isinstance(sink_mode, bool) else (1 if sink_mode else 0)
+        payload = struct.pack("<B", max(0, min(2, mode_byte))) + node_name.encode("utf-8")
         await self._send(CMD_SET_CAPTURE_NODE, 0, payload)
 
     async def phone_start(self, channel_id: int, *, in_followup: bool = False) -> None:
