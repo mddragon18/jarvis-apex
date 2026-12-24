@@ -577,6 +577,9 @@ def resolve_app_launch(app: str) -> dict[str, Any]:
     best_score = 0.0
     best_path: Optional[Path] = None
     best_exec = ""
+    best_wm_cls = ""
+    best_exec_bin = ""
+    scored_candidates: list[tuple[float, str, str]] = []
 
     seen_ids: set[str] = set()
     for ddir in desktop_dirs:
@@ -599,14 +602,31 @@ def resolve_app_launch(app: str) -> dict[str, Any]:
             name_compact = name_norm.replace(" ", "")
             wm_compact = re.sub(r"[^a-z0-9]+", "", wm_cls.lower())
 
+            # Extract primary Exec binary basename (skipping leading `env` / VAR=VAL assignments)
+            exec_bin = ""
+            for tok in exec_raw.split():
+                t_clean = tok.strip("\"'")
+                if not t_clean or t_clean == "env" or "=" in t_clean:
+                    continue
+                exec_bin = Path(t_clean).name.lower()
+                break
+
             score = 0.0
             if p.stem.lower() == q_low or stem_norm == q_norm or (q_compact and stem_compact == q_compact):
                 score = 120.0
+            elif exec_bin and exec_bin == q_low:
+                score = 118.0
+            elif wm_compact and q_compact and wm_compact == q_compact:
+                score = 116.0
             elif name.lower() == q_low or name_norm == q_norm or (q_compact and name_compact == q_compact):
                 score = 115.0
-            elif q_compact and (
-                q_compact in stem_compact or q_compact in name_compact or (wm_compact and q_compact in wm_compact)
+            elif q_norm and (
+                stem_norm.startswith(q_norm + " ") or name_norm.startswith(q_norm + " ")
             ):
+                score = 105.0 + (len(q_compact) / max(1, len(stem_compact or name_compact)))
+            elif q_tokens and q_tokens.issubset(set(stem_norm.split()) | set(name_norm.split())):
+                score = 98.0 + (len(q_compact) / max(1, len(stem_compact or name_compact)))
+            elif q_compact and (q_compact in stem_compact or q_compact in name_compact):
                 score = 90.0 + (len(q_compact) / max(1, len(stem_compact or name_compact)))
             elif q_tokens:
                 cand_tokens = set(stem_norm.split()) | set(name_norm.split())
@@ -616,26 +636,42 @@ def resolve_app_launch(app: str) -> dict[str, Any]:
                     if len(overlap) == len(q_tokens):
                         score += 10.0
 
+            if score == 0.0 and q_compact and wm_compact and q_compact in wm_compact:
+                score = 65.0
+
             if score > 0.0 and (
                 entry.get("Hidden", "").lower() == "true" or entry.get("NoDisplay", "").lower() == "true"
             ):
                 score -= 12.0
 
+            if score >= 45.0:
+                scored_candidates.append((score, p.name, re.sub(r"\s+%[uUfFickvmndDN](?=\s|$)", "", exec_raw).strip()))
+
             if score > best_score:
                 best_score = score
                 best_path = p
                 best_exec = exec_raw
+                best_wm_cls = wm_cls
+                best_exec_bin = exec_bin
 
     if best_path is not None and best_score >= 45.0:
         cleaned_exec = re.sub(r"\s+%[uUfFickvmndDN](?=\s|$)", "", best_exec).strip()
         if not cleaned_exec and shutil.which("gtk-launch"):
             cleaned_exec = f"gtk-launch {best_path.name}"
+        alts = [
+            {"desktop_id": did, "cmd": cmd}
+            for sc, did, cmd in sorted(scored_candidates, key=lambda x: -x[0])
+            if did != best_path.name and sc >= (best_score - 15.0)
+        ][:3]
         return {
             "ok": bool(cleaned_exec),
             "app": app,
             "resolved_cmd": cleaned_exec,
             "desktop_file": str(best_path),
             "desktop_id": best_path.name,
+            "startup_wm_class": best_wm_cls,
+            "exec_bin": best_exec_bin,
+            "alternatives": alts,
         }
 
     for cand in (query, q_low, q_low.replace(" ", "-")):
@@ -647,13 +683,73 @@ def resolve_app_launch(app: str) -> dict[str, Any]:
                 "resolved_cmd": found,
                 "desktop_file": "",
                 "desktop_id": "",
+                "startup_wm_class": "",
+                "exec_bin": Path(found).name.lower(),
+                "alternatives": [],
             }
 
-    return {"ok": False, "app": app, "resolved_cmd": "", "desktop_file": "", "desktop_id": ""}
+    return {
+        "ok": False,
+        "app": app,
+        "resolved_cmd": "",
+        "desktop_file": "",
+        "desktop_id": "",
+        "startup_wm_class": "",
+        "exec_bin": "",
+        "alternatives": [],
+    }
+
+
+def _match_resolved_app_window(
+    resolved: dict[str, Any],
+    clients: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Find an existing Hyprland window matching a resolved `.desktop` app (preferring shadow/special windows)."""
+    wm = str(resolved.get("startup_wm_class") or "").strip().lower()
+    did_stem = Path(str(resolved.get("desktop_id") or "")).stem.lower()
+    exec_bin = str(resolved.get("exec_bin") or "").strip().lower()
+    tokens = {t for t in (wm, did_stem, exec_bin) if t and len(t) >= 3}
+    if not tokens:
+        return None
+
+    shadow_hit: Optional[dict[str, Any]] = None
+    normal_hit: Optional[dict[str, Any]] = None
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("address"):
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        icls = str(c.get("initialClass") or "").strip().lower()
+        if not (cls in tokens or icls in tokens or (wm and (wm == cls or wm == icls))):
+            continue
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        if ws_name.startswith("special:"):
+            if shadow_hit is None:
+                shadow_hit = c
+        elif normal_hit is None:
+            normal_hit = c
+    return shadow_hit or normal_hit
+
+
+def _safe_clients_list() -> list[dict[str, Any]]:
+    try:
+        raw = _hypr_json("clients")
+        return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _safe_active_workspace_id() -> int:
+    try:
+        ws = _hypr_json("activeworkspace")
+        if isinstance(ws, dict) and ws.get("id") is not None:
+            return int(ws["id"])
+    except Exception:
+        pass
+    return 1
 
 
 def launch_app(app: str, workspace: int = 0) -> dict[str, Any]:
-    """Resolve and launch a Linux app via Omarchy Lua `hl.dsp.exec_cmd`, optionally on workspace N."""
+    """Resolve and launch a Linux app via Omarchy Lua `hl.dsp.exec_cmd`, handling shadow/single-instance windows."""
     resolved = resolve_app_launch(app)
     ws_num = int(workspace)
     if not resolved["ok"]:
@@ -664,6 +760,38 @@ def launch_app(app: str, workspace: int = 0) -> dict[str, Any]:
             "error": f"Could not resolve desktop app or binary for {app!r}",
         }
 
+    target_ws = ws_num if ws_num > 0 else _safe_active_workspace_id()
+    before_clients = _safe_clients_list()
+    before_addrs = {str(c.get("address") or "").lower() for c in before_clients}
+
+    # If a single-instance window of this app is already trapped in `special:jarvis`, summon it directly!
+    existing = _match_resolved_app_window(resolved, before_clients)
+    if existing is not None:
+        ex_ws_name = str((existing.get("workspace") or {}).get("name") or "")
+        if ex_ws_name.startswith("special:"):
+            addr = str(existing["address"])
+            mv_reply = _hypr_dispatch(
+                f'hl.dsp.window.move({{ workspace = "{target_ws}", follow = false, window = "address:{addr}" }})'
+            )
+            _hypr_dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+            return {
+                "ok": mv_reply == "ok",
+                "verified_window": mv_reply == "ok",
+                "action": "summoned_from_shadow",
+                "app": app,
+                "resolved_cmd": resolved["resolved_cmd"],
+                "desktop_file": resolved["desktop_file"],
+                "workspace": target_ws,
+                "window": {
+                    "address": addr,
+                    "class": str(existing.get("class") or ""),
+                    "title": str(existing.get("title") or ""),
+                    "from_workspace": ex_ws_name,
+                },
+                "alternatives": resolved.get("alternatives", []),
+                "hypr_reply": mv_reply,
+            }
+
     cmd = resolved["resolved_cmd"]
     if ws_num > 0 and "--gtk-single-instance=true" in cmd:
         cmd = cmd.replace("--gtk-single-instance=true", "--gtk-single-instance=false")
@@ -672,13 +800,100 @@ def launch_app(app: str, workspace: int = 0) -> dict[str, Any]:
     else:
         expr = f"hl.dsp.exec_cmd({json.dumps(cmd)})"
     reply = _hypr_dispatch(expr)
+
+    # Briefly verify whether a new window appeared (or single-instance app was already open elsewhere)
+    spawned: Optional[dict[str, Any]] = None
+    after_clients = before_clients
+    if reply == "ok":
+        for _ in range(8):
+            time.sleep(0.12)
+            after_clients = _safe_clients_list()
+            new_wins = [
+                c for c in after_clients
+                if str(c.get("address") or "").lower() not in before_addrs
+            ]
+            if new_wins:
+                spawned = new_wins[-1]
+                break
+
+    if spawned is not None:
+        sws = (spawned.get("workspace") or {}).get("id") or (spawned.get("workspace") or {}).get("name")
+        return {
+            "ok": True,
+            "verified_window": True,
+            "action": "launched",
+            "app": app,
+            "resolved_cmd": cmd,
+            "desktop_file": resolved["desktop_file"],
+            "workspace": target_ws,
+            "window": {
+                "address": str(spawned.get("address") or ""),
+                "class": str(spawned.get("class") or ""),
+                "title": str(spawned.get("title") or ""),
+                "workspace": sws,
+            },
+            "alternatives": resolved.get("alternatives", []),
+            "hypr_reply": reply,
+        }
+
+    # No new window appeared — check if an existing single-instance window owns it
+    existing_after = _match_resolved_app_window(resolved, after_clients)
+    if existing_after is not None:
+        addr = str(existing_after["address"])
+        ex_ws = existing_after.get("workspace") or {}
+        ex_ws_id = ex_ws.get("id")
+        ex_ws_name = str(ex_ws.get("name") or ex_ws_id or "")
+        if ex_ws_name.startswith("special:") or (ws_num > 0 and ex_ws_id != ws_num):
+            mv_reply = _hypr_dispatch(
+                f'hl.dsp.window.move({{ workspace = "{target_ws}", follow = false, window = "address:{addr}" }})'
+            )
+            _hypr_dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+            return {
+                "ok": mv_reply == "ok",
+                "verified_window": mv_reply == "ok",
+                "action": "moved_existing_window",
+                "app": app,
+                "resolved_cmd": cmd,
+                "desktop_file": resolved["desktop_file"],
+                "workspace": target_ws,
+                "window": {
+                    "address": addr,
+                    "class": str(existing_after.get("class") or ""),
+                    "title": str(existing_after.get("title") or ""),
+                    "from_workspace": ex_ws_name,
+                },
+                "alternatives": resolved.get("alternatives", []),
+                "hypr_reply": mv_reply,
+            }
+        return {
+            "ok": True,
+            "verified_window": True,
+            "action": "already_open",
+            "app": app,
+            "resolved_cmd": cmd,
+            "desktop_file": resolved["desktop_file"],
+            "workspace": ex_ws_id or ex_ws_name,
+            "window": {
+                "address": addr,
+                "class": str(existing_after.get("class") or ""),
+                "title": str(existing_after.get("title") or ""),
+                "workspace": ex_ws_id or ex_ws_name,
+            },
+            "alternatives": resolved.get("alternatives", []),
+            "hypr_reply": reply,
+        }
+
     return {
         "ok": reply == "ok",
+        "verified_window": False,
+        "action": "dispatched_unverified",
         "app": app,
         "resolved_cmd": cmd,
         "desktop_file": resolved["desktop_file"],
         "workspace": ws_num,
+        "alternatives": resolved.get("alternatives", []),
         "hypr_reply": reply,
+        "note": "Launch dispatched, but no matching window appeared on screen yet.",
     }
 
 
@@ -749,11 +964,20 @@ def _active_window_info() -> dict[str, Any]:
 
 
 def type_text_safe(text: str) -> tuple[bool, str]:
-    """Type text into the focused window, bypassing wtype's broken XWayland keymap via clipboard paste."""
+    """Type text into the focused Wayland/XWayland window reliably.
+
+    On Wayland, Chromium/Electron Ozone apps (Antigravity, VS Code, Brave, Discord)
+    notoriously drop leading characters when driven by raw `wtype` virtual-keyboard
+    events. Following the standard Wayland computer-use pattern, multi-character text
+    uses `wl-copy` + universal paste with clipboard save/restore, falling back to
+    paced `wtype -d 15` only if clipboard tooling is unavailable.
+    """
     if not text:
         return False, "empty text"
     win = _active_window_info()
-    if bool(win.get("xwayland")) and shutil.which("wl-copy"):
+    is_xwayland = bool(win.get("xwayland"))
+    use_clipboard = shutil.which("wl-copy") and (is_xwayland or len(text) > 1 or not text.isascii())
+    if use_clipboard:
         prev_clip: Optional[bytes] = None
         if shutil.which("wl-paste"):
             try:
@@ -780,14 +1004,25 @@ def type_text_safe(text: str) -> tuple[bool, str]:
             except Exception:
                 paste_reply = ""
             if paste_reply != "ok":
-                _hypr_dispatch('hl.dsp.send_key_state({ mods = "CTRL", key = "V", state = "down" })')
-                time.sleep(0.05)
-                _hypr_dispatch('hl.dsp.send_key_state({ mods = "CTRL", key = "V", state = "up" })')
-            # Wait past Omarchy's 50ms synthetic key-up timer before restoring clipboard
-            time.sleep(0.12)
-            return True, "clipboard_xwayland"
+                if shutil.which("wtype") and not is_xwayland:
+                    subprocess.run(
+                        ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
+                        timeout=2.0,
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    _hypr_dispatch('hl.dsp.send_key_state({ mods = "CTRL", key = "V", state = "down" })')
+                    time.sleep(0.05)
+                    _hypr_dispatch('hl.dsp.send_key_state({ mods = "CTRL", key = "V", state = "up" })')
+            # Wait past Omarchy's 50ms synthetic key-up timer + Wayland clipboard read before restoring
+            time.sleep(0.14)
+            return True, ("clipboard_xwayland" if is_xwayland else "clipboard_wayland")
         except Exception as exc:
-            return False, f"clipboard_xwayland failed: {exc}"
+            if is_xwayland:
+                return False, f"clipboard_xwayland failed: {exc}"
+            # Fall through to paced wtype on native Wayland if clipboard paste failed
         finally:
             if prev_clip is not None:
                 try:
@@ -804,7 +1039,7 @@ def type_text_safe(text: str) -> tuple[bool, str]:
     if not shutil.which("wtype"):
         return False, "wtype not installed"
     try:
-        subprocess.run(["wtype", "--", text], timeout=3.0, check=True)
+        subprocess.run(["wtype", "-d", "15", "--", text], timeout=5.0, check=True)
         return True, "wtype"
     except Exception as exc:
         return False, f"wtype failed: {exc}"
@@ -1171,6 +1406,41 @@ async def desktop_act(
             "action": "type",
             "chars": len(text),
             "verify": ver,
+        }
+
+    if act in ("close_window", "close"):
+        target = None
+        if window_address:
+            target = {"address": window_address, "class": "", "title": ""}
+        else:
+            target = find_matching_window(query or label)
+        if not target or not target.get("address"):
+            return {
+                "ok": False,
+                "action": "close_window",
+                "error": f"No window found matching {(query or label)!r}" if (query or label) else "No active window found",
+            }
+        addr = str(target["address"])
+        reply = _hypr_dispatch(f"closewindow address:{addr}")
+        await asyncio.sleep(0.15)
+        try:
+            remaining = _hypr_json("clients")
+            still_open = any(
+                isinstance(c, dict) and str(c.get("address") or "").lower() == addr.lower()
+                for c in (remaining if isinstance(remaining, list) else [])
+            )
+        except Exception:
+            still_open = False
+        return {
+            "ok": reply == "ok" and not still_open,
+            "verified_change": not still_open,
+            "action": "close_window",
+            "window": {
+                "address": addr,
+                "class": str(target.get("class") or ""),
+                "title": str(target.get("title") or ""),
+            },
+            "hypr_reply": reply,
         }
 
     if act == "play_media":

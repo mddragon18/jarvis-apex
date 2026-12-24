@@ -24,6 +24,7 @@ ShellRoot {
     property var islandState: ({
         active: false,
         mode: "idle",
+        userText: "",
         text: "",
         toolName: "",
         agyJob: "",
@@ -31,7 +32,8 @@ ShellRoot {
         shadowCount: 0,
         waveform: 0.0,
         followupMs: 0,
-        followupTick: 0
+        followupTick: 0,
+        actions: []
     })
 
     property bool inputOpen: false
@@ -98,6 +100,9 @@ ShellRoot {
     property bool islandHovered: false
     property bool cardHovered: false
     property bool dockHovered: false
+
+    readonly property bool siriVisible: Boolean(islandState.active) || Boolean(cardState.visible) || inputOpen || controlCenterOpen
+    readonly property bool hasScreenOverlay: annotations.length > 0 || walkthroughActive || Boolean(ghostState.visible) || lassoActive
 
     readonly property var controlCenterItems: {
         const items = [];
@@ -286,10 +291,12 @@ ShellRoot {
         root.islandState = Object.assign({}, root.islandState, {
             active: false,
             mode: "idle",
+            userText: "",
             text: "",
             toolName: "",
             waveform: 0.0,
-            followupMs: 0
+            followupMs: 0,
+            actions: []
         });
         root.sendBridge({ dismiss: true });
     }
@@ -550,12 +557,20 @@ ShellRoot {
                 if (next.mode !== "idle") next.active = true;
                 if (next.mode === "idle") {
                     next.waveform = 0.0;
+                    next.userText = "";
+                    next.actions = [];
                     root.liveCaption = "";
+                } else if (next.mode === "listening") {
+                    next.userText = "";
+                    next.text = "";
+                    next.actions = [];
                 } else if (next.mode !== "listening") {
                     root.liveCaption = "";
                 }
             }
+            if (msg.user_text !== undefined) next.userText = String(msg.user_text);
             if (msg.text !== undefined) next.text = String(msg.text);
+            if (msg.actions !== undefined && Array.isArray(msg.actions)) next.actions = msg.actions;
             if (msg.tool_name !== undefined) next.toolName = String(msg.tool_name);
             if (msg.agy_job !== undefined) next.agyJob = String(msg.agy_job);
             if (msg.agy_detail !== undefined) next.agyDetail = String(msg.agy_detail);
@@ -739,10 +754,12 @@ ShellRoot {
             root.islandState = Object.assign({}, root.islandState, {
                 active: false,
                 mode: "idle",
+                userText: "",
                 text: "",
                 toolName: "",
                 waveform: 0.0,
-                followupMs: 0
+                followupMs: 0,
+                actions: []
             });
         }
     }
@@ -803,6 +820,107 @@ ShellRoot {
         onTriggered: hudBridge.running = true
     }
 
+    // Window 1: Compact top-right macOS Siri Panel (allocates zero fullscreen framebuffer)
+    Variants {
+        model: Quickshell.screens
+
+        PanelWindow {
+            id: siriWin
+            required property var modelData
+            screen: modelData
+            visible: root.siriVisible
+
+            anchors {
+                top: true
+                right: true
+            }
+            margins {
+                top: 18
+                right: 18
+            }
+
+            implicitWidth: siriPanel.implicitWidth
+            implicitHeight: siriPanel.implicitHeight
+
+            WlrLayershell.namespace: "jarvis-apex-siri"
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.keyboardFocus: root.inputOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+            exclusionMode: ExclusionMode.Ignore
+            color: "transparent"
+
+            SiriPanel {
+                id: siriPanel
+                anchors.top: parent.top
+                anchors.right: parent.right
+                islandState: root.islandState
+                cardState: root.cardState
+                statusMeta: root.statusMeta
+                serviceHealth: root.serviceHealth
+                activeItems: root.controlCenterItems
+                inputOpen: root.inputOpen
+                controlCenterOpen: root.controlCenterOpen
+                liveCaption: root.liveCaption
+                copiedFlash: root.copiedFlash
+                onDismissRequested: root.dismissIsland()
+                onDismissCardRequested: root.dismissCard()
+                onActionTriggered: (actionId, value) => root.handleCardAction(actionId, value)
+                onTextSubmitted: text => {
+                    root.inputOpen = false;
+                    root.sendBridge({ text_input: text });
+                }
+                onToggleInputRequested: {
+                    root.controlCenterOpen = false;
+                    root.inputOpen = !root.inputOpen;
+                    if (root.inputOpen) {
+                        const next = Object.assign({}, root.islandState);
+                        next.active = true;
+                        root.islandState = next;
+                        islandAutoHide.stop();
+                    }
+                }
+                onToggleControlCenterRequested: {
+                    root.inputOpen = false;
+                    root.controlCenterOpen = !root.controlCenterOpen;
+                    if (root.controlCenterOpen) {
+                        root.islandState = Object.assign({}, root.islandState, { active: true });
+                        islandAutoHide.stop();
+                    }
+                }
+                onUndoRequested: root.sendBridge({ undo: true })
+                onToggleQuietRequested: {
+                    const nextQuiet = !Boolean(root.statusMeta.quietMode);
+                    root.statusMeta = Object.assign({}, root.statusMeta, { quietMode: nextQuiet });
+                    root.sendBridge({ toggle_quiet: nextQuiet });
+                }
+                onToggleSentinelRequested: {
+                    const nextSent = !Boolean(root.statusMeta.sentinelEnabled);
+                    root.statusMeta = Object.assign({}, root.statusMeta, { sentinelEnabled: nextSent });
+                    root.sendBridge({ toggle_sentinel: nextSent });
+                }
+                onCalibrateMicRequested: root.sendBridge({ calibrate_mic: true })
+                onOpenLassoRequested: {
+                    root.controlCenterOpen = false;
+                    root.inputOpen = false;
+                    root.lassoActive = true;
+                }
+                onCancelItemRequested: (kind, id) => {
+                    if (kind === "reminder") {
+                        root.remindersList = root.remindersList.filter(r => r.id !== id);
+                        root.sendBridge({ card_action: "dismiss", card_id: id, value: "reminder" });
+                    } else {
+                        root.removeJob(id);
+                        root.sendBridge({ cancel_watcher: id });
+                    }
+                }
+                onHoverChanged: hovered => {
+                    root.islandHovered = hovered;
+                    root.cardHovered = hovered;
+                }
+            }
+        }
+    }
+
+    // Window 2: Passive click-through fullscreen overlay (mapped ONLY when Guidance/Ghost/Lasso active)
     Variants {
         model: Quickshell.screens
 
@@ -810,6 +928,7 @@ ShellRoot {
             id: overlayWin
             required property var modelData
             screen: modelData
+            visible: root.hasScreenOverlay
 
             anchors {
                 top: true
@@ -820,16 +939,13 @@ ShellRoot {
 
             WlrLayershell.namespace: "jarvis-apex-hud"
             WlrLayershell.layer: WlrLayer.Overlay
-            WlrLayershell.keyboardFocus: (root.inputOpen || root.lassoActive) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+            WlrLayershell.keyboardFocus: root.lassoActive ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
             exclusionMode: ExclusionMode.Ignore
             color: "transparent"
 
-            // Hardware click-through everywhere except active cockpit surfaces
+            // Hardware click-through everywhere except active Lasso drag surface
             mask: Region {
-                item: (island.hitTarget.width > 0 && island.hitTarget.height > 0) ? island.hitTarget : null
-                Region { item: (smartCard.hitTarget.width > 0 && smartCard.hitTarget.height > 0) ? smartCard.hitTarget : null }
-                Region { item: (jobDock.hitTarget.width > 0 && jobDock.hitTarget.height > 0) ? jobDock.hitTarget : null }
-                Region { item: (lassoOverlay.hitTarget.width > 0 && lassoOverlay.hitTarget.height > 0) ? lassoOverlay.hitTarget : null }
+                item: (lassoOverlay.hitTarget.width > 0 && lassoOverlay.hitTarget.height > 0) ? lassoOverlay.hitTarget : null
             }
 
             GuidanceCanvas {
@@ -865,107 +981,6 @@ ShellRoot {
                 }
                 onLassoCancelled: {
                     root.lassoActive = false;
-                }
-            }
-
-            Column {
-                id: cockpitColumn
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: 24
-                anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 8
-
-                JobDock {
-                    id: jobDock
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    jobs: root.jobs
-                    shadowWindows: root.shadowWindows
-                    shadowPipPath: root.shadowPipPath
-                    shadowPipAvailable: root.shadowPipAvailable
-                    shadowPipTick: root.shadowPipTick
-                    themeColors: root.themeColors
-                    onActionTriggered: (actionId, value) => root.handleCardAction(actionId, value)
-                    onJobDismissed: jobId => root.removeJob(jobId)
-                    onSummonShadow: query => root.sendBridge({ summon_shadow: query })
-                    onCloseShadow: query => root.sendBridge({ close_shadow: query })
-                    onPeekShadow: root.sendBridge({ peek_shadow: true })
-                    onShadowPipActiveChanged: active => root.sendBridge({ shadow_pip_active: active, fps: 2.0 })
-                    onHoverChanged: hovered => { root.dockHovered = hovered; }
-                }
-
-                SmartCard {
-                    id: smartCard
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    cardState: root.cardState
-                    themeColors: root.themeColors
-                    copiedFlash: root.copiedFlash
-                    onActionTriggered: (actionId, value) => root.handleCardAction(actionId, value)
-                    onDismissCardRequested: root.dismissCard()
-                    onHoverChanged: hovered => { root.cardHovered = hovered; }
-                }
-
-                DynamicIsland {
-                    id: island
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    islandState: root.islandState
-                    statusMeta: root.statusMeta
-                    serviceHealth: root.serviceHealth
-                    activeItems: root.controlCenterItems
-                    controlCenterOpen: root.controlCenterOpen
-                    themeColors: root.themeColors
-                    inputOpen: root.inputOpen
-                    liveCaption: root.liveCaption
-                    onDismissRequested: root.dismissIsland()
-                    onTextSubmitted: text => {
-                        root.inputOpen = false;
-                        root.sendBridge({ text_input: text });
-                    }
-                    onToggleInputRequested: {
-                        root.controlCenterOpen = false;
-                        root.inputOpen = !root.inputOpen;
-                        if (root.inputOpen) {
-                            const next = Object.assign({}, root.islandState);
-                            next.active = true;
-                            root.islandState = next;
-                            islandAutoHide.stop();
-                        }
-                    }
-                    onToggleControlCenterRequested: {
-                        root.inputOpen = false;
-                        root.controlCenterOpen = !root.controlCenterOpen;
-                        if (root.controlCenterOpen) {
-                            root.islandState = Object.assign({}, root.islandState, { active: true });
-                            islandAutoHide.stop();
-                        }
-                    }
-                    onUndoRequested: root.sendBridge({ undo: true })
-                    onToggleQuietRequested: {
-                        const nextQuiet = !Boolean(root.statusMeta.quietMode);
-                        root.statusMeta = Object.assign({}, root.statusMeta, { quietMode: nextQuiet });
-                        root.sendBridge({ toggle_quiet: nextQuiet });
-                    }
-                    onToggleSentinelRequested: {
-                        const nextSent = !Boolean(root.statusMeta.sentinelEnabled);
-                        root.statusMeta = Object.assign({}, root.statusMeta, { sentinelEnabled: nextSent });
-                        root.sendBridge({ toggle_sentinel: nextSent });
-                    }
-                    onCalibrateMicRequested: root.sendBridge({ calibrate_mic: true })
-                    onOpenLassoRequested: {
-                        root.controlCenterOpen = false;
-                        root.inputOpen = false;
-                        root.lassoActive = true;
-                    }
-                    onCancelItemRequested: (kind, id) => {
-                        if (kind === "reminder") {
-                            root.remindersList = root.remindersList.filter(r => r.id !== id);
-                            root.sendBridge({ card_action: "dismiss", card_id: id, value: "reminder" });
-                        } else {
-                            root.removeJob(id);
-                            root.sendBridge({ cancel_watcher: id });
-                        }
-                    }
-                    onPeekShadowRequested: root.sendBridge({ peek_shadow: true })
-                    onHoverChanged: hovered => { root.islandHovered = hovered; }
                 }
             }
         }

@@ -131,7 +131,7 @@ async def stream_hermes_run_deltas(
         json={
             "session_id": session_id,
             "input": user_text,
-            "model_options": {"reasoning": {"enabled": False}},
+            "model_options": {"reasoning": {"enabled": True, "effort": "low"}},
         },
         timeout=30.0,
     )

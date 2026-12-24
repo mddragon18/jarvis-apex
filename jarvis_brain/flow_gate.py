@@ -274,6 +274,11 @@ class FlowSnapshot:
         return self.in_call or self.in_fullscreen or self.actively_typing or self.quiet_mode
 
     @property
+    def notifications_unseen(self) -> bool:
+        """True when desktop notifications are occluded or unseen (excludes normal typing)."""
+        return self.in_call or self.in_fullscreen or self.quiet_mode or self.is_away
+
+    @property
     def reason(self) -> str:
         if self.in_call:
             return f"in_call:{self.call_app or 'unknown'}"

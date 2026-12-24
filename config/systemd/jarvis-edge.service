@@ -1,18 +1,20 @@
 [Unit]
-Description=Jarvis Apex Local Edge Wake Daemon (serpent -> :8650)
-After=pipewire.service jarvis-arbiter.service
+Description=Jarvis Apex Unified Pipecat Voice Daemon (serpent + :8651 WS + :8650 Arbiter + Sentinel + Panic)
+After=pipewire.service hermes-gateway.service
 
 [Service]
 Type=simple
 WorkingDirectory=/home/md/Projects/jarvis-apex
 EnvironmentFile=-/home/md/.local/share/jarvis/livekit.env
 Environment="MALLOC_ARENA_MAX=2"
-ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_audio.wake_arbiter --edge --device-id serpent --arbiter-url http://127.0.0.1:8650
+Environment="JARVIS_VOICE_REASONING_EFFORT=high"
+ExecStart=/home/md/Projects/jarvis-apex/.venv/bin/python -m jarvis_voice --device-id serpent
 Restart=on-failure
 RestartSec=2
 CPUAffinity=12-15
 Nice=-5
-MemoryMax=1800M
+MemoryMax=1200M
+MemorySwapMax=0
 
 [Install]
 WantedBy=default.target

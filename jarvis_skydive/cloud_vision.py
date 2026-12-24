@@ -315,10 +315,27 @@ async def _call_gemini_vision(
         ],
         "generationConfig": gen_cfg,
     }
+    last_exc: Optional[Exception] = None
+    data: dict[str, Any] = {}
     async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        for attempt in range(2):
+            try:
+                resp = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(0.35)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                last_exc = None
+                break
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.35)
+                    continue
+                raise
+    if last_exc is not None:
+        raise last_exc
 
     candidates = data.get("candidates") or []
     if not candidates:
@@ -381,12 +398,93 @@ def _get_active_win_and_cursor() -> tuple[dict[str, Any], Optional[list[int]]]:
     return active_win, cursor
 
 
+def _get_visible_workspace_windows(active_win: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    """Return mapped windows on the active workspace, sorted left-to-right, for VLM OS grounding."""
+    import subprocess
+
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], timeout=0.5, text=True)
+        clients = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(clients, list):
+        return []
+
+    active_addr = str((active_win or {}).get("address") or "").lower()
+    target_ws_id = ((active_win or {}).get("workspace") or {}).get("id")
+    if target_ws_id is None:
+        try:
+            ws_raw = subprocess.check_output(["hyprctl", "activeworkspace", "-j"], timeout=0.5, text=True)
+            target_ws_id = json.loads(ws_raw).get("id")
+        except Exception:
+            target_ws_id = None
+
+    windows: list[dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped", True) or c.get("hidden"):
+            continue
+        ws_id = (c.get("workspace") or {}).get("id")
+        if target_ws_id is not None and ws_id != target_ws_id:
+            continue
+        at = c.get("at") or [0, 0]
+        size = c.get("size") or [0, 0]
+        windows.append(
+            {
+                "class": str(c.get("class") or c.get("initialClass") or "").strip(),
+                "title": str(c.get("title") or c.get("initialTitle") or "").strip()[:80],
+                "at": [int(at[0]), int(at[1])] if len(at) >= 2 else [0, 0],
+                "size": [int(size[0]), int(size[1])] if len(size) >= 2 else [0, 0],
+                "active": bool(active_addr and str(c.get("address") or "").lower() == active_addr),
+            }
+        )
+    windows.sort(key=lambda w: (w["at"][0], w["at"][1]))
+    return windows
+
+
+def _format_window_grounding_lines(
+    scope: str,
+    active_win: Optional[dict[str, Any]],
+    visible_windows: Sequence[dict[str, Any]],
+) -> str:
+    """Build deterministic OS window context so cloud vision never misidentifies known desktop apps."""
+    lines: list[str] = []
+    if active_win and (active_win.get("class") or active_win.get("title")):
+        acls = str(active_win.get("class") or active_win.get("initialClass") or "").strip()
+        atitle = str(active_win.get("title") or "").strip()[:80]
+        asize = active_win.get("size") or []
+        size_s = f" ({asize[0]}x{asize[1]})" if len(asize) >= 2 else ""
+        lines.append(f'Focused window: app="{acls}" title="{atitle}"{size_s}')
+    if visible_windows:
+        parts = []
+        for idx, w in enumerate(visible_windows[:8], start=1):
+            focus_tag = " [FOCUSED]" if w.get("active") else ""
+            parts.append(
+                f'[{idx}] app="{w["class"]}" title="{w["title"]}" '
+                f'at=({w["at"][0]},{w["at"][1]}) size={w["size"][0]}x{w["size"][1]}{focus_tag}'
+            )
+        lines.append("Workspace windows (left-to-right): " + "; ".join(parts))
+    if not lines:
+        return ""
+    scope_note = (
+        "The image is cropped to the FOCUSED window only."
+        if (scope or "").strip().lower() == "active"
+        else "The image shows the full screen or requested region."
+    )
+    return (
+        "OS window ground truth (trust these exact app names over visual guesses; "
+        "do NOT call an IDE/desktop app a 'web browser' if the window class says otherwise):\n"
+        + "\n".join(lines)
+        + f"\n{scope_note}\n"
+    )
+
+
 async def jarvis_see_screen(
     question: str = "What is currently on this screen? Answer concisely in 1-2 short spoken sentences.",
     scope: str = "active",
     roi: Optional[Sequence[int]] = None,
     *,
     active_win: Optional[dict[str, Any]] = None,
+    visible_windows: Optional[list[dict[str, Any]]] = None,
     cursor: Optional[Sequence[int]] = None,
     url: str = "",
     force: bool = False,
@@ -403,6 +501,8 @@ async def jarvis_see_screen(
             active_win = det_win
         if cursor is None:
             cursor = det_cur
+    if visible_windows is None:
+        visible_windows = await asyncio.to_thread(_get_visible_workspace_windows, active_win)
 
     if not force:
         blocked, reason = should_block_cloud_vision(active_win, url=url)
@@ -436,9 +536,11 @@ async def jarvis_see_screen(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    grounding = _format_window_grounding_lines(scope, active_win, visible_windows)
     prompt = (
         f"You are Jarvis's fast visual cortex looking at a cropped desktop screenshot ({scope}). "
         "Reply accurately and concisely in plain English (no markdown). Do NOT invent unreadable numbers.\n"
+        f"{grounding}"
         f"Question: {question.strip()}"
     )
     caller = _gemini_fn or _call_gemini_vision
@@ -452,10 +554,23 @@ async def jarvis_see_screen(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    active_summary = (
+        {
+            "class": str(active_win.get("class") or ""),
+            "title": str(active_win.get("title") or "")[:80],
+        }
+        if active_win
+        else {}
+    )
     return {
         "ok": bool(answer),
         "answer": answer,
         "scope": scope,
+        "active_window": active_summary,
+        "visible_windows": [
+            {"class": w["class"], "title": w["title"], "active": w["active"]}
+            for w in visible_windows[:8]
+        ],
         "crop": crop_info,
         "jpeg_bytes": len(crop_jpg),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),

@@ -1,4 +1,4 @@
-"""In-process Phonon 31M (ptts) streaming TTS engine with 3-word prosodic first-chunk flush."""
+"""In-process Phonon 31M (ptts) streaming TTS engine with clause-aware streaming chunker."""
 from __future__ import annotations
 
 import math
@@ -105,45 +105,61 @@ def sanitize_for_speech(text: str) -> str:
     return s
 
 
+_SENTENCE_BREAK_RE = re.compile(r"([.!?;:—](?:\s+|$))")
+_COMMA_BREAK_RE = re.compile(r"(,\s+)")
+
+
 class ProsodicChunker:
-    """Flushes the first chunk at 3-4 words + phrase break (or 5 words max) for <20ms TTFA,
-    then flushes subsequent chunks on clause boundaries.
+    """Clause-aware streaming chunker for natural, gap-free TTS prosody.
+
+    Flushes on natural sentence boundaries (`.!?;:—`), commas once a clause has
+    >=4 words, or at a soft ~12-word phrase boundary when a sentence runs long
+    without punctuation. Never force-chops the first 3 words mid-clause.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, min_comma_words: int = 4, max_unbroken_words: int = 14) -> None:
         self._buf: str = ""
-        self._first_flushed: bool = False
+        self._min_comma_words = max(2, int(min_comma_words))
+        self._max_unbroken_words = max(8, int(max_unbroken_words))
+
+    def _next_split_index(self, text: str) -> int | None:
+        m_sent = _SENTENCE_BREAK_RE.search(text)
+        m_comma = None
+        for cand in _COMMA_BREAK_RE.finditer(text):
+            if len(sanitize_for_speech(text[: cand.end()]).split()) >= self._min_comma_words:
+                m_comma = cand
+                break
+        if m_sent and m_comma:
+            return min(m_sent.end(), m_comma.end())
+        if m_sent:
+            return m_sent.end()
+        if m_comma:
+            return m_comma.end()
+        return None
 
     def push(self, delta: str) -> list[str]:
         self._buf += delta
         chunks: list[str] = []
 
-        if not self._first_flushed:
-            cleaned = sanitize_for_speech(self._buf)
-            words = cleaned.split()
-            m = _CLAUSE_BREAK_RE.search(cleaned)
-            if m and len(cleaned[: m.end()].split()) >= 1:
-                head = cleaned[: m.end()].strip()
-                tail = cleaned[m.end() :]
-                chunks.append(head)
-                self._buf = tail
-                self._first_flushed = True
-            elif len(words) >= 4:
-                head = " ".join(words[:3])
-                tail = " ".join(words[3:])
-                chunks.append(head)
-                self._buf = (" " + tail) if tail else ""
-                self._first_flushed = True
-
-        if self._first_flushed:
-            while True:
-                m = _CLAUSE_BREAK_RE.search(self._buf)
-                if not m:
-                    break
-                piece = sanitize_for_speech(self._buf[: m.end()])
-                self._buf = self._buf[m.end() :]
+        while True:
+            split_idx = self._next_split_index(self._buf)
+            if split_idx is not None:
+                piece = sanitize_for_speech(self._buf[:split_idx])
+                self._buf = self._buf[split_idx:]
                 if piece:
                     chunks.append(piece)
+                continue
+
+            # Soft fallback for very long unpunctuated runs: flush a clean phrase
+            # while leaving at least 2 trailing words so we never split mid-word.
+            cleaned = sanitize_for_speech(self._buf)
+            words = cleaned.split()
+            if len(words) >= self._max_unbroken_words and self._buf.endswith((" ", "\n", "\t")):
+                cut_n = self._max_unbroken_words - 2
+                chunks.append(" ".join(words[:cut_n]))
+                self._buf = " ".join(words[cut_n:]) + " "
+                continue
+            break
 
         return chunks
 

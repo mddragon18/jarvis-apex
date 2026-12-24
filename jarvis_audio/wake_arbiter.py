@@ -39,9 +39,11 @@ LIVEKIT_ENV_PATH = Path("/home/md/.local/share/jarvis/livekit.env")
 WAKE_MODEL_DIR = Path("/home/md/.local/share/jarvis/models/wakeword")
 
 ARBITER_PORT = 8650
+WS_VOICE_PORT = int(os.environ.get("JARVIS_WS_PORT", "8651"))
 ARBITER_WINDOW_MS = 100.0
 DEFAULT_ROOM = "jarvis-main"
 DEFAULT_LIVEKIT_WSS = "wss://serpent.peacock-skink.ts.net:7443"
+DEFAULT_WS_VOICE_URL = f"ws://100.114.72.57:{WS_VOICE_PORT}/ws/voice"
 
 USBC_MIC_NODE = "alsa_input.usb-Generic_AB13X_USB_Audio_20210926172016-00.mono-fallback"
 AEC_MIC_NODE = "jarvis_aec_source"
@@ -221,6 +223,7 @@ class WakeClaim:
     screen_active: bool
     ts_ms: float
     room: str = DEFAULT_ROOM
+    force: bool = False
     score: float = 0.0
 
 
@@ -277,6 +280,37 @@ class WakeArbiter:
             rms_db=claim.rms_db,
             confidence=claim.confidence,
         )
+        # Explicit user push-to-wake skips the 100ms multi-device race immediately (<1ms)
+        if claim.force:
+            t0 = time.monotonic()
+            token, livekit_url = mint_livekit_jwt(claim.device_id, claim.room)
+            arb_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self.last_winner = {
+                "device_id": claim.device_id,
+                "score": round(claim.score, 2),
+                "ts": time.time(),
+                "participants": [claim.device_id],
+                "arbitration_ms": arb_ms,
+            }
+            try:
+                RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+                LAST_DEVICE_FILE.write_text(json.dumps(self.last_winner), encoding="utf-8")
+            except OSError:
+                pass
+            return {
+                "grant": True,
+                "device_id": claim.device_id,
+                "winner": claim.device_id,
+                "score": round(claim.score, 2),
+                "winner_score": round(claim.score, 2),
+                "participants": [claim.device_id],
+                "arbitration_ms": arb_ms,
+                "room": claim.room,
+                "token": token,
+                "livekit_url": livekit_url,
+                "ws_url": DEFAULT_WS_VOICE_URL,
+            }
+
         async with self._lock:
             if self._active_race is None or self._active_race.done.is_set():
                 race = WakeRace()
@@ -302,6 +336,7 @@ class WakeArbiter:
         if granted:
             resp["token"] = race.token
             resp["livekit_url"] = race.livekit_url
+            resp["ws_url"] = DEFAULT_WS_VOICE_URL
         return resp
 
 
@@ -332,6 +367,7 @@ def create_arbiter_app(window_ms: float = ARBITER_WINDOW_MS) -> web.Application:
             screen_active=bool(body.get("screen_active", False)),
             ts_ms=float(body.get("ts_ms", time.time() * 1000.0)),
             room=str(body.get("room", DEFAULT_ROOM)),
+            force=bool(body.get("force", False)),
         )
         result = await arbiter.submit_claim(claim)
         return web.json_response(result)
@@ -499,9 +535,17 @@ async def run_edge_daemon(
     except Exception as exc:
         print(f"[jarvis-edge:{device_id}] Voice engine init warning: {exc}", flush=True)
 
-    # Optional unified LiveKit room bridge (Workstream F: 1 process instead of 2)
+    # Unified remote transport: direct persistent Tailscale WebSocket (:8651).
+    # Legacy LiveKit FFI bridge is opt-in (JARVIS_ENABLE_LIVEKIT=1) to save RAM and avoid reconnect noise.
     livekit_task: Optional[asyncio.Task] = None
-    if voice_engine is not None and hasattr(voice_engine, "run_livekit_bridge"):
+    ws_voice_task: Optional[asyncio.Task] = None
+    if voice_engine is not None and hasattr(voice_engine, "run_ws_voice_server"):
+        ws_voice_task = asyncio.create_task(voice_engine.run_ws_voice_server())
+    if (
+        os.environ.get("JARVIS_ENABLE_LIVEKIT", "").strip() == "1"
+        and voice_engine is not None
+        and hasattr(voice_engine, "run_livekit_bridge")
+    ):
         livekit_task = asyncio.create_task(voice_engine.run_livekit_bridge())
 
     if voice_engine is not None:
@@ -610,8 +654,6 @@ async def run_edge_daemon(
             partial = clean_transcript(raw_p)
             if partial and capturing_utterance:
                 send_hud({"type": "caption", "text": partial, "final": False})
-                if len(partial.split()) >= 4:
-                    asyncio.create_task(voice_engine.adapter.speculative_kv_warmup(partial))
         except Exception:
             pass
         finally:
@@ -1336,6 +1378,8 @@ async def run_edge_daemon(
         audio_task.cancel()
         sink_watch_task.cancel()
         keyterms_task.cancel()
+        if ws_voice_task is not None:
+            ws_voice_task.cancel()
         if livekit_task is not None:
             livekit_task.cancel()
         if voice_engine is not None:

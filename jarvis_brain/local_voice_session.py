@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from jarvis_audio.biometric_gate import normalize_p95_pcm16
-from jarvis_audio.earcons import PersistentAudioPlayer, build_earcons
+from jarvis_audio.earcons import PersistentAudioPlayer, build_earcons, make_thinking_pulse
 from jarvis_audio.phonon_tts import PhononTTS, ProsodicChunker, sanitize_for_speech
 from jarvis_audio.pipewire_duck import PipeWireDucker
 from jarvis_audio.stt_engine import STTEngine, load_locked_stt
@@ -48,8 +48,11 @@ from jarvis_skydive.undo_ledger import peek_undo, undo_last
 
 LIVEKIT_ENV_PATH = Path("/home/md/.local/share/jarvis/livekit.env")
 EVENTS_SOCK = Path("/run/user/1000/jarvis/events.sock")
+WS_VOICE_HOST = os.environ.get("JARVIS_WS_HOST", "0.0.0.0")
+WS_VOICE_PORT = int(os.environ.get("JARVIS_WS_PORT", "8651"))
 SESSION_IDLE_RESET_SEC = 20 * 60  # Rotate voice session after 20 min idle (prevents multi-day KV bloat)
 SESSION_MAX_TURNS = 16  # Hard cap turns per session so voice context stays small without slow LLM compression
+VOICE_REASONING_EFFORT = os.environ.get("JARVIS_VOICE_REASONING_EFFORT", "high").strip().lower() or "high"
 
 _CONFIRM_PHRASES = frozenset(
     {
@@ -170,9 +173,40 @@ _DISMISS_PHRASES = frozenset(
 )
 
 _CARD_DETAIL_RE = re.compile(
-    r"(```|`|https?://|/[\w.\-]+/|\b\d+(?:\.\d+)?\b|\berror\b|\bfailed\b|\btraceback\b)",
+    r"(```|https?://|\btraceback\b)",
     re.IGNORECASE,
 )
+
+
+def _friendly_tool_label(raw_name: str) -> str:
+    s = (raw_name or "").strip().lower()
+    if not s:
+        return "Working"
+    if "calendar" in s or "gws" in s:
+        return "Checking calendar"
+    if "mail" in s or "gmail" in s:
+        return "Checking mail"
+    if "escalate" in s or "kanban" in s:
+        return "Queuing deep task"
+    if "web" in s or "search" in s or "browse" in s:
+        return "Searching"
+    if "perceive" in s or "see_screen" in s:
+        return "Reading screen"
+    if "switch_workspace" in s or "move_window" in s:
+        return "Managing windows"
+    if "launch_app" in s:
+        return "Opening app"
+    if "desktop_act" in s:
+        return "Acting on screen"
+    if "terminal" in s:
+        return "Running command"
+    if "remind" in s:
+        return "Setting reminder"
+    if "shadow" in s:
+        return "Background app"
+    if "media" in s:
+        return "Media"
+    return "Working"
 
 
 def _friendly_reflex_label(action: str) -> str:
@@ -314,7 +348,6 @@ def build_smart_card_payload(
     needs_card = (
         force
         or quiet_mode
-        or len(display_text) >= 45
         or bool(_CARD_DETAIL_RE.search(display_text))
         or is_structured_reply(display_text)
     )
@@ -377,6 +410,7 @@ class LocalVoiceTurnEngine:
 
         self.player = player or PersistentAudioPlayer(sample_rate=self.phonon.sample_rate)
         self.earcons: dict[str, bytes] = build_earcons(self.phonon.sample_rate)
+        self._thinking_pulse_pcm: bytes = make_thinking_pulse(self.phonon.sample_rate)
         self.ducker = PipeWireDucker(duck_factor=0.25)
 
         self.router = ReflexRouter(api_key=self.api_key)
@@ -887,10 +921,11 @@ class LocalVoiceTurnEngine:
         notify_screencast({"cmd": "wake", "fps": 2, "ttl_s": 25})
 
         send_hud({"type": "caption", "text": cleaned, "final": True})
-        send_hud({"type": "island", "active": True, "mode": "thinking", "text": cleaned[:52]})
+        send_hud({"type": "island", "active": True, "mode": "thinking", "user_text": cleaned, "text": ""})
 
         local_audio_enqueued = False
         sent_speaking_event = False
+        is_remote_device = source_device not in (self.device_id, "hud", "desktop")
 
         async def _emit_audio(
             pcm24: bytes,
@@ -900,6 +935,10 @@ class LocalVoiceTurnEngine:
             pipeline: bool = True,
         ) -> bool:
             nonlocal local_audio_enqueued, sent_speaking_event
+            if not pcm24:
+                if on_progress is not None and text_len > 0:
+                    on_progress(text_len)
+                return True
             if self.quiet_mode:
                 if on_progress is not None and text_len > 0:
                     on_progress(text_len)
@@ -931,28 +970,115 @@ class LocalVoiceTurnEngine:
                     self._speaking_active = False
 
         spoke_anything = False
+        phrase_q: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        audio_q: asyncio.Queue[Optional[tuple[bytes, int, Optional[Callable[[int], None]]]]] = asyncio.Queue()
+        audio_aborted = False
+        tool_pulse_task: Optional[asyncio.Task[Any]] = None
+        tool_pulse_fired = False
+
+        def _cancel_tool_pulse() -> None:
+            nonlocal tool_pulse_task
+            if tool_pulse_task is not None and not tool_pulse_task.done():
+                tool_pulse_task.cancel()
+            tool_pulse_task = None
+
+        async def _delayed_tool_pulse() -> None:
+            nonlocal tool_pulse_fired
+            try:
+                await asyncio.sleep(2.5)
+                if tool_pulse_fired or spoke_anything or self.quiet_mode or _panic_ts() > panic_before:
+                    return
+                tool_pulse_fired = True
+                if audio_sink_cb is not None:
+                    await audio_sink_cb(self._thinking_pulse_pcm)
+                else:
+                    self.player.enqueue(self._thinking_pulse_pcm)
+            except asyncio.CancelledError:
+                pass
+
+        async def _tts_worker() -> None:
+            """Synthesize queued clauses off the event loop using streaming PCM where available."""
+            loop = asyncio.get_running_loop()
+            use_stream = callable(getattr(self.phonon, "stream_pcm16", None))
+            try:
+                while True:
+                    clean = await phrase_q.get()
+                    if clean is None:
+                        break
+                    if audio_aborted or _panic_ts() > panic_before:
+                        continue
+                    if self.quiet_mode:
+                        self.adapter.mark_spoken_chars(len(clean))
+                        continue
+
+                    if use_stream:
+                        # Stream sub-clause PCM chunks immediately onto audio_q so TTFA is minimal
+                        # and the next clause begins synthesizing before playback drains.
+                        def _pump_stream(text_item: str) -> int:
+                            chunk_count = 0
+                            for pcm_frame in self.phonon.stream_pcm16(text_item):
+                                if audio_aborted or _panic_ts() > panic_before:
+                                    break
+                                if pcm_frame:
+                                    chunk_count += 1
+                                    loop.call_soon_threadsafe(audio_q.put_nowait, (pcm_frame, 0, None))
+                            return chunk_count
+
+                        emitted = await asyncio.to_thread(_pump_stream, clean)
+                        if emitted > 0:
+                            await audio_q.put((b"", len(clean), self.adapter.mark_spoken_chars))
+                    else:
+                        pcm24 = await asyncio.to_thread(self.phonon.synth_pcm16, clean)
+                        await audio_q.put((pcm24, len(clean), self.adapter.mark_spoken_chars))
+            finally:
+                await audio_q.put(None)
+
+        async def _audio_worker() -> None:
+            """Drain synthesized PCM frames to local player or remote WebSocket/LiveKit sink."""
+            nonlocal audio_aborted
+            while True:
+                item = await audio_q.get()
+                if item is None:
+                    break
+                if audio_aborted or _panic_ts() > panic_before:
+                    continue
+                pcm24, tlen, prog_cb = item
+                ok = await _emit_audio(pcm24, text_len=tlen, on_progress=prog_cb)
+                if not ok:
+                    audio_aborted = True
+
+        tts_task = asyncio.create_task(_tts_worker())
+        audio_task = asyncio.create_task(_audio_worker())
         try:
             self.current_session_id()
             handoff_note = self._pending_handoff_note
             self._pending_handoff_note = ""
 
-            ctx = await gather_ambient_context(cleaned, include_cursor_element=True)
-            ambient_prefix = format_ambient_prefix(ctx, device_id=source_device, sim=1.0, conf=stt_conf)
-            lasso = self.consume_pending_lasso_roi()
-            if lasso is not None:
-                lx, ly, lw, lh = int(lasso["x"]), int(lasso["y"]), int(lasso["w"]), int(lasso["h"])
-                ambient_prefix += (
-                    f" [LASSO_ROI x={lx} y={ly} w={lw} h={lh} — user boxed this exact region; "
-                    f"pass scope='lasso', roi=[{lx},{ly},{lw},{lh}] to jarvis_see_screen or jarvis_watch_screen]"
-                )
+            if is_remote_device:
+                # Skip desktop hyprctl/wl-paste subprocesses for phone/remote turns (~150ms saved)
+                ambient_prefix = f"[dev={source_device}|sim=1.00|conf={stt_conf:.2f}]"
+                active_win = "remote"
+            else:
+                ctx = await gather_ambient_context(cleaned, include_cursor_element=True)
+                ambient_prefix = format_ambient_prefix(ctx, device_id=source_device, sim=1.0, conf=stt_conf)
+                active_win = str((ctx.get("active_window") or {}).get("class") or "") or _active_window_class()
+                lasso = self.consume_pending_lasso_roi()
+                if lasso is not None:
+                    lx, ly, lw, lh = int(lasso["x"]), int(lasso["y"]), int(lasso["w"]), int(lasso["h"])
+                    ambient_prefix += (
+                        f" [LASSO_ROI x={lx} y={ly} w={lw} h={lh} — user boxed this exact region; "
+                        f"pass scope='lasso', roi=[{lx},{ly},{lw},{lh}] to jarvis_see_screen or jarvis_watch_screen]"
+                    )
 
+            reasoning_on = VOICE_REASONING_EFFORT not in ("off", "none", "false", "0")
             run_id = await self.adapter.start_run(
                 cleaned,
                 device_id=source_device,
-                active_window=_active_window_class(),
+                active_window=active_win,
                 sim=1.0,
                 conf=stt_conf,
-                reasoning_enabled=False,
+                reasoning_enabled=reasoning_on,
+                reasoning_effort=VOICE_REASONING_EFFORT if reasoning_on else None,
                 ambient_prefix=ambient_prefix,
                 handoff_note=handoff_note,
             )
@@ -965,31 +1091,32 @@ class LocalVoiceTurnEngine:
             speech_capped = False
             spoken_sentences = 0
             spoken_chars_queued = 0
+            last_hud_reply_ts = 0.0
 
             async def _speak_text(text: str) -> bool:
                 nonlocal spoke_anything, spoken_sentences, spoken_chars_queued
-                if not text:
-                    return True
+                if not text or audio_aborted:
+                    return not audio_aborted
                 for phrase in chunker.push(text):
                     clean = sanitize_for_speech(phrase)
                     if not clean:
                         continue
+                    _cancel_tool_pulse()
                     spoken_sentences += len(_SENTENCE_END_RE.findall(clean))
                     spoken_chars_queued += len(clean)
-                    if not self.quiet_mode:
-                        if not spoke_anything:
-                            spoke_anything = True
-                            send_hud({"type": "island", "active": True, "mode": "speaking", "text": clean[:52]})
-                        pcm24 = await asyncio.to_thread(self.phonon.synth_pcm16, clean)
-                        if not await _emit_audio(
-                            pcm24,
-                            text_len=len(clean),
-                            on_progress=self.adapter.mark_spoken_chars,
-                        ):
-                            return False
-                    else:
-                        self.adapter.mark_spoken_chars(len(clean))
-                return True
+                    if not self.quiet_mode and not spoke_anything:
+                        spoke_anything = True
+                        send_hud(
+                            {
+                                "type": "island",
+                                "active": True,
+                                "mode": "speaking",
+                                "user_text": cleaned,
+                                "text": _strip_silent_tag("".join(full_reply)) or clean,
+                            }
+                        )
+                    await phrase_q.put(clean)
+                return not audio_aborted
 
             def _clip_for_structured_offload(delta_text: str, acc_text: str) -> str:
                 """Stop speaking before bullets/code blocks or after 2 sentences of dense multi-line output."""
@@ -1010,16 +1137,46 @@ class LocalVoiceTurnEngine:
             async for ev in self.adapter.stream_events(run_id):
                 p_now = _panic_ts()
                 if p_now > panic_before:
+                    audio_aborted = True
+                    _cancel_tool_pulse()
                     await self.adapter.stop_active_run(run_id)
                     self.adapter.reset_active_run_state()
                     self._rotate_fresh_after_panic(p_now)
                     return False
+
+                if ev.event_type in ("tool.started", "tool.start", "tool.call", "tool.calling"):
+                    tname = str((ev.raw or {}).get("tool") or (ev.raw or {}).get("name") or "")
+                    label = _friendly_tool_label(tname)
+                    send_hud({"type": "island", "active": True, "mode": "tool", "user_text": cleaned, "tool_name": label, "text": label})
+                    await _emit_event({"phase": "tool", "tool": label})
+                    if not spoke_anything and not tool_pulse_fired and tool_pulse_task is None:
+                        tool_pulse_task = asyncio.create_task(_delayed_tool_pulse())
+                    continue
+
+                if ev.event_type in ("tool.completed", "tool.complete", "tool.result", "tool.error", "tool.failed"):
+                    _cancel_tool_pulse()
+                    if not spoke_anything:
+                        send_hud({"type": "island", "active": True, "mode": "thinking", "user_text": cleaned, "tool_name": "", "text": ""})
+                        await _emit_event({"phase": "thinking"})
+                    continue
 
                 if ev.event_type == "message.delta" and ev.text:
                     full_reply.append(ev.text)
                     if silent_reply or speech_capped:
                         continue
                     acc_now = "".join(full_reply)
+                    now_m = time.monotonic()
+                    if spoke_anything and (now_m - last_hud_reply_ts) >= 0.08:
+                        last_hud_reply_ts = now_m
+                        send_hud(
+                            {
+                                "type": "island",
+                                "active": True,
+                                "mode": "speaking",
+                                "user_text": cleaned,
+                                "text": _strip_silent_tag(acc_now),
+                            }
+                        )
                     if not prefix_checked:
                         prefix_buf += ev.text
                         stripped = prefix_buf.lstrip()
@@ -1051,6 +1208,7 @@ class LocalVoiceTurnEngine:
                         if speak_piece and not await _speak_text(speak_piece):
                             break
 
+            _cancel_tool_pulse()
             if not prefix_checked and prefix_buf:
                 stripped = prefix_buf.strip()
                 if _is_internal_cancel_reply(stripped):
@@ -1078,30 +1236,37 @@ class LocalVoiceTurnEngine:
                 if rem:
                     clean = sanitize_for_speech(rem)
                     if clean:
-                        if not self.quiet_mode:
-                            if not spoke_anything:
-                                spoke_anything = True
-                                send_hud({"type": "island", "active": True, "mode": "speaking", "text": clean[:52]})
-                            pcm24 = await asyncio.to_thread(self.phonon.synth_pcm16, clean)
-                            await _emit_audio(
-                                pcm24,
-                                text_len=len(clean),
-                                on_progress=self.adapter.mark_spoken_chars,
+                        if not self.quiet_mode and not spoke_anything:
+                            spoke_anything = True
+                            send_hud(
+                                {
+                                    "type": "island",
+                                    "active": True,
+                                    "mode": "speaking",
+                                    "user_text": cleaned,
+                                    "text": reply_text or clean,
+                                }
                             )
-                        else:
-                            self.adapter.mark_spoken_chars(len(clean))
+                        await phrase_q.put(clean)
                 elif structured_offload and not spoke_anything and reply_text and not self.quiet_mode:
                     lead = extract_spoken_lead_in(reply_text)
                     clean_lead = sanitize_for_speech(lead)
                     if clean_lead:
                         spoke_anything = True
-                        send_hud({"type": "island", "active": True, "mode": "speaking", "text": clean_lead[:52]})
-                        pcm24 = await asyncio.to_thread(self.phonon.synth_pcm16, clean_lead)
-                        await _emit_audio(
-                            pcm24,
-                            text_len=len(clean_lead),
-                            on_progress=self.adapter.mark_spoken_chars,
+                        send_hud(
+                            {
+                                "type": "island",
+                                "active": True,
+                                "mode": "speaking",
+                                "user_text": cleaned,
+                                "text": reply_text,
+                            }
                         )
+                        await phrase_q.put(clean_lead)
+
+            # Signal TTS worker to finish and wait for decoupled synthesis + remote sink drain
+            await phrase_q.put(None)
+            await asyncio.gather(tts_task, audio_task, return_exceptions=True)
 
             print(
                 f"[jarvis-voice:{source_device}] reply={reply_text!r} silent={silent_reply} "
@@ -1121,13 +1286,29 @@ class LocalVoiceTurnEngine:
                 top_undo = None
             card = build_smart_card_payload(
                 reply_text,
-                title="Jarvis",
+                title="June",
                 quiet_mode=self.quiet_mode,
                 undo_entry=top_undo,
                 force=structured_offload,
             )
             if card is not None:
                 send_hud(card)
+            elif reply_text and not is_remote_device:
+                # Unified Siri panel displays the reply smoothly with inline Copy/Undo — no detached card
+                inline_actions: list[dict[str, str]] = [{"id": "copy", "label": "Copy", "value": reply_text}]
+                if top_undo is not None:
+                    inline_actions.append({"id": "undo", "label": "Undo", "value": str(top_undo.get("id") or "")})
+                send_hud(
+                    {
+                        "type": "island",
+                        "active": True,
+                        "mode": "speaking" if local_audio_enqueued else "done",
+                        "user_text": cleaned,
+                        "text": reply_text,
+                        "actions": inline_actions,
+                        "auto_hide_ms": 0 if local_audio_enqueued else 9000,
+                    }
+                )
 
             self.emit_status_meta()
 
@@ -1139,28 +1320,38 @@ class LocalVoiceTurnEngine:
                         self._speaking_active = False
 
             if self.quiet_mode:
-                send_hud({"type": "island", "active": True, "mode": "done", "text": "Done", "auto_hide_ms": 2200})
+                send_hud({"type": "island", "active": True, "mode": "done", "user_text": cleaned, "text": reply_text or "Done", "auto_hide_ms": 9000})
             elif not spoke_anything and _panic_ts() <= panic_before:
                 if audio_sink_cb is not None:
                     await audio_sink_cb(self.earcons.get("tick", self.phonon.micro_acks["tick"]))
                 else:
                     self.play_earcon("tick")
-                send_hud({"type": "island", "active": True, "mode": "done", "text": "Done", "auto_hide_ms": 2200})
+                send_hud({"type": "island", "active": True, "mode": "done", "user_text": cleaned, "text": reply_text or "Done", "auto_hide_ms": 4000})
+            elif reply_text and not is_remote_device and _panic_ts() <= panic_before:
+                send_hud({"type": "island", "active": True, "mode": "done", "user_text": cleaned, "text": reply_text, "auto_hide_ms": 9000})
 
             if audio_sink_cb is not None:
                 await _emit_event({"phase": "done", "reply": reply_text})
 
             return _panic_ts() <= panic_before
         except asyncio.CancelledError:
+            audio_aborted = True
+            _cancel_tool_pulse()
             self.adapter.reset_active_run_state()
             raise
         except Exception as exc:
+            audio_aborted = True
+            _cancel_tool_pulse()
             print(f"[jarvis-voice:{source_device}] Hermes turn error: {exc}", flush=True)
             self.play_earcon("error")
-            send_hud({"type": "island", "active": True, "mode": "halted", "text": "Error", "auto_hide_ms": 2000})
+            send_hud({"type": "island", "active": True, "mode": "halted", "text": "Error", "auto_hide_ms": 2500})
             await _emit_event({"phase": "done", "reply": ""})
             return False
         finally:
+            _cancel_tool_pulse()
+            for t in (tts_task, audio_task):
+                if not t.done():
+                    t.cancel()
             if self._active_turn_gen == my_gen:
                 self._speaking_active = False
                 if self._active_turn_task is asyncio.current_task():
@@ -1384,3 +1575,243 @@ class LocalVoiceTurnEngine:
             except Exception as exc:
                 print(f"[jarvis-lk-bridge] Reconnecting in 15s ({exc})", flush=True)
             await asyncio.sleep(15.0)
+
+    def create_ws_voice_app(self) -> Any:
+        """Build the aiohttp app serving persistent low-latency `/ws/voice` over Tailscale."""
+        from aiohttp import WSMsgType, web
+
+        app = web.Application()
+
+        async def _health(_req: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "service": "jarvis-ws-voice",
+                    "device_id": self.device_id,
+                    "sample_rate_in": 16000,
+                    "sample_rate_out": self.phonon.sample_rate,
+                }
+            )
+
+        async def _ws_voice(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=4 * 1024 * 1024)
+            await ws.prepare(request)
+
+            fast_stt = self.stt._get_fallback() if hasattr(self.stt, "_get_fallback") else self.stt
+            remote_vad = SileroVAD()
+            turn_lock = asyncio.Lock()
+            send_lock = asyncio.Lock()
+            device_id = request.query.get("device_id", "remote-ws")
+            turn_active = False
+            active_turn_task: Optional[asyncio.Task[Any]] = None
+
+            buf = bytearray()
+            speech_chunks: list[bytes] = []
+            in_speech = False
+            silence_frames = 0
+            voiced_frames = 0
+            frames_since_partial = 0
+            partial_running = False
+            last_partial = ""
+
+            def _reset_capture() -> None:
+                nonlocal in_speech, silence_frames, voiced_frames, frames_since_partial, last_partial
+                buf.clear()
+                speech_chunks.clear()
+                in_speech = False
+                silence_frames = 0
+                voiced_frames = 0
+                frames_since_partial = 0
+                last_partial = ""
+
+            async def _send_json(payload: dict[str, Any]) -> None:
+                if ws.closed:
+                    return
+                async with send_lock:
+                    if not ws.closed:
+                        try:
+                            await ws.send_str(json.dumps(payload))
+                        except Exception:
+                            pass
+
+            async def _send_pcm24(pcm24: bytes) -> None:
+                if ws.closed or not pcm24:
+                    return
+                # Push PCM24 directly as binary WS frames (no real-time sleep stall!)
+                chunk_size = 9600  # 200ms @ 24kHz s16le per WS frame
+                async with send_lock:
+                    for off in range(0, len(pcm24), chunk_size):
+                        if ws.closed:
+                            return
+                        try:
+                            await ws.send_bytes(pcm24[off : off + chunk_size])
+                        except Exception:
+                            return
+
+            async def _emit_partial(snap: bytes) -> None:
+                nonlocal partial_running, last_partial
+                partial_running = True
+                try:
+                    res = await asyncio.to_thread(fast_stt.transcribe_pcm16, snap, 16000)
+                    partial = clean_transcript((res.text or "").strip())
+                    if partial and partial != last_partial and not turn_lock.locked() and not ws.closed:
+                        last_partial = partial
+                        await _send_json({"phase": "listening", "transcript": partial})
+                except Exception:
+                    pass
+                finally:
+                    partial_running = False
+
+            async def _run_ws_turn(utterance: bytes, dev_id: str, v_ms: float, *, in_followup: bool = False) -> None:
+                nonlocal turn_active
+                async with turn_lock:
+                    turn_active = False
+                    keep_open = False
+                    try:
+                        stt_pcm = await asyncio.to_thread(_prepare_stt_pcm16, utterance, remote_vad, 16000)
+                        final_res = await asyncio.to_thread(fast_stt.transcribe_pcm16, stt_pcm, 16000)
+                        raw_final = (final_res.text or "").strip()
+                        cleaned_final = clean_transcript(raw_final)
+                        if cleaned_final:
+                            await _send_json({"phase": "thinking", "transcript": cleaned_final})
+                        keep_open = await self.handle_utterance(
+                            utterance,
+                            forced_push_to_wake=False,
+                            source_device=dev_id,
+                            audio_sink_cb=_send_pcm24,
+                            event_sink_cb=_send_json,
+                            pre_transcript=raw_final,
+                            pre_conf=final_res.confidence,
+                            voiced_ms=v_ms,
+                            in_followup=in_followup,
+                        )
+                        if keep_open:
+                            await _send_json({"phase": "followup", "followup_ms": 10000})
+                    except asyncio.CancelledError:
+                        await _send_json({"phase": "done", "followup_ms": 0})
+                        raise
+                    except Exception as exc:
+                        print(f"[jarvis-ws-voice] turn error ({dev_id}): {exc}", flush=True)
+                        await _send_json({"phase": "done", "followup_ms": 0})
+
+            turn_is_followup = False
+
+            def _dispatch_current_utterance() -> None:
+                nonlocal active_turn_task, turn_active
+                utterance = b"".join(speech_chunks)
+                v_ms = voiced_frames * 32.0
+                was_fu = turn_is_followup
+                _reset_capture()
+                turn_active = False
+                if len(utterance) >= 9600 and not turn_lock.locked():  # >= 0.3s audio
+                    active_turn_task = asyncio.create_task(
+                        _run_ws_turn(utterance, device_id, v_ms, in_followup=was_fu)
+                    )
+                else:
+                    asyncio.create_task(_send_json({"phase": "done", "followup_ms": 0}))
+
+            await _send_json({"type": "ready", "sample_rate_in": 16000, "sample_rate_out": self.phonon.sample_rate})
+            print(f"[jarvis-ws-voice] Connected client={device_id} remote={request.remote}", flush=True)
+
+            try:
+                async for msg in ws:
+                    if msg.type == WSMsgType.TEXT:
+                        try:
+                            data = json.loads(msg.data)
+                        except json.JSONDecodeError:
+                            continue
+                        mtype = str(data.get("type") or "").lower()
+                        if mtype == "ping":
+                            await _send_json({"type": "pong", "ts": time.time()})
+                        elif mtype == "turn_start":
+                            if data.get("device_id"):
+                                device_id = str(data["device_id"])
+                            turn_is_followup = bool(data.get("followup", False))
+                            if active_turn_task is not None and not active_turn_task.done():
+                                active_turn_task.cancel()
+                            await self._cancel_active_turn(clear_interrupt_prefix=True)
+                            _reset_capture()
+                            turn_active = True
+                            if not turn_is_followup:
+                                await _send_json({"phase": "listening", "transcript": "", "reply": "", "tool": ""})
+                            else:
+                                await _send_json({"phase": "listening"})
+                        elif mtype == "turn_end":
+                            if turn_active and speech_chunks:
+                                _dispatch_current_utterance()
+                            else:
+                                turn_active = False
+                                _reset_capture()
+                                await _send_json({"phase": "done"})
+                        elif mtype in ("barge_in", "stop", "cancel"):
+                            turn_active = False
+                            _reset_capture()
+                            if active_turn_task is not None and not active_turn_task.done():
+                                active_turn_task.cancel()
+                            await self._cancel_active_turn(clear_interrupt_prefix=True)
+                            await _send_json({"phase": "done"})
+                    elif msg.type == WSMsgType.BINARY:
+                        if not turn_active or turn_lock.locked():
+                            continue
+                        buf.extend(msg.data)
+                        while len(buf) >= VAD_FRAME_BYTES:
+                            chunk = bytes(buf[:VAD_FRAME_BYTES])
+                            del buf[:VAD_FRAME_BYTES]
+                            prob = remote_vad.prob_frame(chunk)
+                            if prob >= 0.42:
+                                in_speech = True
+                                silence_frames = 0
+                                voiced_frames += 1
+                                frames_since_partial += 1
+                                speech_chunks.append(chunk)
+                                if (
+                                    voiced_frames >= 5
+                                    and frames_since_partial >= 8
+                                    and not partial_running
+                                    and not turn_lock.locked()
+                                ):
+                                    frames_since_partial = 0
+                                    asyncio.create_task(_emit_partial(b"".join(speech_chunks)))
+                            elif in_speech:
+                                speech_chunks.append(chunk)
+                                silence_frames += 1
+                                if silence_frames >= 12:  # ~384ms trailing silence
+                                    _dispatch_current_utterance()
+                                    break
+                            else:
+                                # Keep small pre-speech pad (up to ~320ms) so soft opening consonants never clip
+                                speech_chunks.append(chunk)
+                                if len(speech_chunks) > 10:
+                                    speech_chunks.pop(0)
+                    elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                        break
+            finally:
+                if active_turn_task is not None and not active_turn_task.done():
+                    active_turn_task.cancel()
+                print(f"[jarvis-ws-voice] Disconnected client={device_id}", flush=True)
+            return ws
+
+        app.router.add_get("/health", _health)
+        app.router.add_get("/ws/voice", _ws_voice)
+        return app
+
+    async def run_ws_voice_server(
+        self,
+        host: str = WS_VOICE_HOST,
+        port: int = WS_VOICE_PORT,
+    ) -> None:
+        """Serve persistent direct Tailscale WebSocket audio stream (`/ws/voice`) on `:8651`."""
+        from aiohttp import web
+
+        app = self.create_ws_voice_app()
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, host, port, reuse_address=True)
+        try:
+            await site.start()
+            print(f"[jarvis-ws-voice] Listening on ws://{host}:{port}/ws/voice", flush=True)
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            await runner.cleanup()

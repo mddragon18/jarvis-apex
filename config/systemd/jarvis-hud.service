@@ -9,7 +9,7 @@ Restart=on-failure
 RestartSec=2
 CPUAffinity=12-15
 Nice=-5
-MemoryMax=256M
+MemoryMax=512M
 
 [Install]
 WantedBy=default.target

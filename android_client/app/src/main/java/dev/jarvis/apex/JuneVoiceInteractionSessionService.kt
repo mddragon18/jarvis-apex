@@ -227,7 +227,10 @@ private class JuneVoiceInteractionSession(
 
         val primaryText = when {
             ui.lastError != null -> ui.lastError
+            ui.phase == VoicePhase.THINKING && ui.toolLine.isNotBlank() && ui.transcript.isNotBlank() ->
+                "${ui.transcript}\n${ui.toolLine}..."
             ui.transcript.isNotBlank() -> ui.transcript
+            ui.phase == VoicePhase.THINKING && ui.toolLine.isNotBlank() -> "${ui.toolLine}..."
             ui.phase == VoicePhase.THINKING -> "Thinking..."
             ui.phase == VoicePhase.SPEAKING -> "Speaking..."
             else -> "Listening..."

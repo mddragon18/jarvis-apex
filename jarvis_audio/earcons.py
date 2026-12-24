@@ -131,6 +131,14 @@ def build_earcons(sample_rate: int = 24000) -> dict[str, bytes]:
         return dict(result)
 
 
+def make_thinking_pulse(sample_rate: int = 24000) -> bytes:
+    """Subtle, low-volume 70ms warm pulse emitted once during long silent tool runs (>2.5s)."""
+    a = _soft_tone(sample_rate, 34.0, 440.0, 493.88, harmonic2=0.12, attack_pow=1.2)
+    b = _soft_tone(sample_rate, 36.0, 523.25, 523.25, harmonic2=0.10, attack_pow=1.2)
+    gap = np.zeros(max(1, int(round(sample_rate * 0.008))), dtype=np.float32)
+    return _finalize_earcon(np.concatenate([a, gap, b]), target_peak=0.11)
+
+
 @dataclass
 class _AudioItem:
     pcm: np.ndarray

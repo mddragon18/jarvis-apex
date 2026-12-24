@@ -22,6 +22,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import time
 import urllib.parse
@@ -47,6 +48,7 @@ SENTINEL_STATE_PATH = DATA_DIR / "sentinel_state.json"
 STEAM_APPS_DIR = Path.home() / ".local" / "share" / "Steam" / "steamapps"
 DOWNLOADS_DIR = Path.home() / "Downloads"
 HERMES_ENV_PATH = Path("/home/md/.hermes/.env")
+KANBAN_DB_PATH = Path("/home/md/.hermes/kanban.db")
 GOOGLE_TOKEN_PATH = Path("/home/md/.hermes/google_token.json")
 JUNE_CRON_DIRS = (
     Path("/home/md/.hermes/cron/outputs"),
@@ -271,10 +273,18 @@ class DownloadsMonitor:
         steam_dir: Path = STEAM_APPS_DIR,
         downloads_dir: Path = DOWNLOADS_DIR,
         watchers_path: Path = WATCHERS_JSON,
+        enable_steam: Optional[bool] = None,
     ) -> None:
         self.steam_dir = Path(steam_dir)
         self.downloads_dir = Path(downloads_dir)
         self.watchers_path = Path(watchers_path)
+        if enable_steam is None:
+            self.enable_steam = (
+                os.environ.get("JARVIS_STEAM_ALERTS") == "1"
+                or self.steam_dir != Path(STEAM_APPS_DIR)
+            )
+        else:
+            self.enable_steam = bool(enable_steam)
         self._steam_prev: dict[str, tuple[float, int, str]] = {}
         self._steam_active: dict[str, str] = {}
         self._dl_prev: dict[str, tuple[float, int]] = {}
@@ -286,7 +296,8 @@ class DownloadsMonitor:
         progress_cards: list[dict[str, Any]] = []
         completions: list[FlowEvent] = []
 
-        self._poll_steam(t, progress_cards, completions)
+        if self.enable_steam:
+            self._poll_steam(t, progress_cards, completions)
         self._poll_downloads(t, progress_cards, completions)
         self._poll_watchers(t, progress_cards)
         return progress_cards, completions
@@ -721,6 +732,46 @@ class ScheduleMailMonitor:
 # ---------------------------------------------------------------------------
 
 
+def _unwrap_dbus_value(val: Any) -> Any:
+    return getattr(val, "value", val)
+
+
+def parse_dbus_notify_body(body: list[Any]) -> Optional[dict[str, Any]]:
+    """Decode a freedesktop ``org.freedesktop.Notifications.Notify`` D-Bus body ``(susssasa{sv}i)``."""
+    if not isinstance(body, (list, tuple)) or len(body) < 5:
+        return None
+    app = str(body[0] or "").strip()
+    summary = str(body[3] or "").strip()
+    text = str(body[4] or "").strip()
+    if app.lower() in {"jarvis", "jarvis apex", "june"}:
+        return None
+    if not summary and not text:
+        return None
+
+    raw_hints = body[6] if len(body) > 6 and isinstance(body[6], dict) else {}
+    hints = {str(k): _unwrap_dbus_value(v) for k, v in raw_hints.items()}
+
+    urg_raw = hints.get("urgency", 1)
+    try:
+        urg_int = int(urg_raw)
+    except (TypeError, ValueError):
+        urg_int = 1
+    urgency = {0: "low", 1: "normal", 2: "critical"}.get(urg_int, "normal")
+
+    transient = bool(
+        hints.get("transient")
+        or hints.get("x-canonical-private-synchronous")
+        or hints.get("synchronous")
+    )
+    return {
+        "app": app or "System",
+        "summary": summary,
+        "body": text,
+        "urgency": urgency,
+        "transient": transient,
+    }
+
+
 @dataclass
 class _MissedEntry:
     app: str
@@ -753,11 +804,12 @@ class MissedNotificationsDigestor:
         body: str = "",
         *,
         urgency: str = "normal",
+        transient: bool = False,
         suppressed: bool = True,
         ts: Optional[float] = None,
     ) -> bool:
-        """Record a notification if suppressed; returns True when buffered."""
-        if not suppressed:
+        """Record a notification if suppressed; ignores ephemeral transient/low-urgency toasts."""
+        if not suppressed or transient or str(urgency or "normal").lower() == "low":
             return False
         t = time.time() if ts is None else float(ts)
         app_clean = (app or "System").strip()
@@ -813,7 +865,7 @@ class MissedNotificationsDigestor:
             card_id=f"digest-{int(t)}",
             variant="briefing",
             title=f"{total} missed notification{'s' if total != 1 else ''}",
-            body=body,
+            body="" if summary_items else body,
             source="sentinel",
             tier="actionable",
             auto_hide_ms=25000,
@@ -1615,6 +1667,114 @@ class EventBus:
                 pass
 
 
+class KanbanVoiceMonitor:
+    """Zero-LLM read-only watcher for voice-escalated Hermes Kanban tasks (`created_by = 'jarvis-voice'`)."""
+
+    def __init__(self, db_path: Path = KANBAN_DB_PATH, *, poll_interval_s: float = 6.0) -> None:
+        self.db_path = Path(db_path)
+        self.poll_interval_s = float(poll_interval_s)
+        self._last_poll_ts: float = 0.0
+        self._notified: dict[str, str] = {}
+        self._primed: bool = False
+
+    def _read_voice_tasks(self) -> list[dict[str, Any]]:
+        if not self.db_path.is_file():
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    "SELECT id, title, status, result, last_failure_error, completed_at "
+                    "FROM tasks WHERE created_by = 'jarvis-voice' "
+                    "ORDER BY created_at DESC LIMIT 20"
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+        except Exception:
+            return []
+
+    def poll(self, now: Optional[float] = None) -> tuple[list[dict[str, Any]], list[FlowEvent]]:
+        t = time.time() if now is None else float(now)
+        if self._last_poll_ts > 0.0 and (t - self._last_poll_ts) < self.poll_interval_s:
+            return [], []
+        self._last_poll_ts = t
+
+        rows = self._read_voice_tasks()
+        if not self._primed:
+            self._primed = True
+            for r in rows:
+                st = str(r.get("status") or "").lower()
+                if st in ("done", "review", "blocked", "archived"):
+                    self._notified[str(r.get("id") or "")] = st
+            return [], []
+
+        job_updates: list[dict[str, Any]] = []
+        events: list[FlowEvent] = []
+        for r in rows:
+            tid = str(r.get("id") or "")
+            if not tid:
+                continue
+            st = str(r.get("status") or "").lower()
+            if st not in ("done", "review", "blocked"):
+                continue
+            if self._notified.get(tid) == st:
+                continue
+            self._notified[tid] = st
+
+            title = str(r.get("title") or tid).strip()
+            raw_summary = str(r.get("result") or r.get("last_failure_error") or "").strip()
+            summary = raw_summary[:280] if raw_summary else f"Task {title} is now {st}."
+            label = "Done" if st == "done" else ("Needs review" if st == "review" else "Blocked")
+            hud_status = "done" if st == "done" else ("ready" if st == "review" else "failed")
+
+            job_updates.append(
+                {
+                    "type": "job_update",
+                    "kind": "kanban",
+                    "job_id": tid,
+                    "title": title[:42],
+                    "detail": label,
+                    "status": hud_status,
+                }
+            )
+            card = make_card(
+                card_id=f"kanban-{tid}-{st}",
+                variant="briefing" if st != "blocked" else "alert",
+                title=f"Kanban {label}: {title[:48]}",
+                body=summary,
+                source="kanban",
+                tier="actionable",
+                auto_hide_ms=22000,
+                actions=[
+                    {"id": "copy", "label": "Copy", "value": summary},
+                    {"id": "dismiss", "label": "Dismiss"},
+                ],
+                meta={"task_id": tid, "status": st},
+                ts=t,
+            )
+            speak = (
+                f"Finished {title}. {summary[:140]}"
+                if st == "done"
+                else f"Heads up, {title} needs your input on Kanban."
+            )
+            events.append(
+                FlowEvent(
+                    event_id=card["id"],
+                    tier="actionable",
+                    title=card["title"],
+                    body=summary,
+                    speak_text=speak,
+                    source="kanban",
+                    dedup_key=f"kanban:{tid}:{st}",
+                    card=card,
+                    ts=t,
+                )
+            )
+        return job_updates, events
+
+
 # ---------------------------------------------------------------------------
 # Main Sentinel Orchestrator
 # ---------------------------------------------------------------------------
@@ -1636,6 +1796,7 @@ class SentinelDaemon:
         vitals: Optional[SystemVitalsMonitor] = None,
         presence: Optional[PresenceDetector] = None,
         reminders: Optional[RemindersTicker] = None,
+        kanban: Optional[KanbanVoiceMonitor] = None,
         prep: Optional[CloudLitePrep] = None,
         tick_interval_s: float = 2.0,
         vitals_interval_s: float = 15.0,
@@ -1658,6 +1819,7 @@ class SentinelDaemon:
         self.digestor = digestor or MissedNotificationsDigestor()
         self.vitals = vitals or SystemVitalsMonitor()
         self.reminders = reminders or RemindersTicker()
+        self.kanban = kanban or KanbanVoiceMonitor()
         self.prep = prep or CloudLitePrep()
 
         self._announce_fn = announce_fn or (
@@ -1673,7 +1835,6 @@ class SentinelDaemon:
         self._last_vitals_ts: float = 0.0
         self._recent_finished_downloads: list[str] = []
         self._spoken_log: list[str] = []
-        self._dbus_proc: Optional[asyncio.subprocess.Process] = None
         self._action_handlers: list[Callable[[dict[str, Any]], Any]] = []
 
     def register_action_handler(self, fn: Callable[[dict[str, Any]], Any]) -> None:
@@ -1950,17 +2111,32 @@ class SentinelDaemon:
         for ev in rem_events:
             await self._dispatch_flow_event(ev, now=t)
 
-        # Morning / Desk-Return Brief (triggered on first unlock or >45m idle)
+        # Monitor 7: Voice-escalated Hermes Kanban Tasks (read-only SQLite, 0 LLM)
+        kb_jobs, kb_events = self.kanban.poll(t)
+        for jb in kb_jobs:
+            await self.bus.broadcast(jb)
+            self._hud_fn(jb)
+        for ev in kb_events:
+            await self._dispatch_flow_event(ev, now=t)
+
+        # Morning / Desk-Return Brief (only when there is actually something to report)
         if "morning_brief_due" in transitions:
-            brief_ev = await self.prep.build_morning_brief(
-                events=sched["events"],
-                priority_mail=sched["priority_mail"],
-                cron_items=self.schedule_mail.cached_cron_items,
-                finished_downloads=self._recent_finished_downloads,
-                now=t,
+            has_brief_content = bool(
+                sched["events"]
+                or sched["priority_mail"]
+                or self.schedule_mail.cached_cron_items
+                or self._recent_finished_downloads
             )
-            self._recent_finished_downloads.clear()
-            await self._dispatch_flow_event(brief_ev, now=t)
+            if has_brief_content:
+                brief_ev = await self.prep.build_morning_brief(
+                    events=sched["events"],
+                    priority_mail=sched["priority_mail"],
+                    cron_items=self.schedule_mail.cached_cron_items,
+                    finished_downloads=self._recent_finished_downloads,
+                    now=t,
+                )
+                self._recent_finished_downloads.clear()
+                await self._dispatch_flow_event(brief_ev, now=t)
 
         # Monitor 3 + Breakpoint Flush on natural breakpoint exit
         if bp_trigger:
@@ -1980,11 +2156,12 @@ class SentinelDaemon:
         body: str = "",
         *,
         urgency: str = "normal",
+        transient: bool = False,
         now: Optional[float] = None,
     ) -> bool:
-        """Accept a D-Bus notification; digest silently if user is suppressed/away."""
+        """Accept a D-Bus notification; digest silently only when unseen (away/fullscreen/call/quiet)."""
         t = time.time() if now is None else float(now)
-        if self.enable_timeline:
+        if self.enable_timeline and not transient:
             try:
                 record_event("notification", app=app, title=summary, detail=body)
             except Exception:
@@ -1995,7 +2172,8 @@ class SentinelDaemon:
             summary,
             body,
             urgency=urgency,
-            suppressed=(snap.speech_suppressed or snap.is_away),
+            transient=transient,
+            suppressed=snap.notifications_unseen,
             ts=t,
         )
 
@@ -2014,44 +2192,73 @@ class SentinelDaemon:
         await self._dispatch_flow_event(ev)
 
     async def _watch_dbus_notifications(self, stop: asyncio.Event) -> None:
+        """Monitor ``org.freedesktop.Notifications.Notify`` via structured D-Bus wire protocol."""
         if not self.enable_dbus_notifications:
             return
         try:
-            self._dbus_proc = await asyncio.create_subprocess_exec(
-                "dbus-monitor",
-                "interface='org.freedesktop.Notifications',member='Notify'",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+            from dbus_fast import BusType, Message, MessageType
+            from dbus_fast.aio import MessageBus
         except Exception:
             return
-        buf: list[str] = []
-        assert self._dbus_proc.stdout is not None
-        while not stop.is_set():
-            line_b = await self._dbus_proc.stdout.readline()
-            if not line_b:
-                break
-            line = line_b.decode("utf-8", errors="ignore").strip()
-            if "member=Notify" in line:
-                buf.clear()
-                continue
-            if line.startswith('string "'):
-                buf.append(line[8:-1])
-                if len(buf) >= 4:
-                    app, _icon, summary, body = buf[0], buf[1], buf[2], buf[3]
-                    if app.lower() not in {"jarvis", "jarvis apex"}:
-                        await self.ingest_notification(app, summary, body)
-                    buf.clear()
 
-    async def serve(self) -> None:
+        bus = None
+        try:
+            bus = await MessageBus(bus_type=BusType.SESSION).connect()
+            loop = asyncio.get_running_loop()
+
+            def _on_message(msg: Any) -> bool:
+                if msg.message_type != MessageType.METHOD_CALL:
+                    return False
+                if msg.interface == "org.freedesktop.Notifications" and msg.member == "Notify":
+                    parsed = parse_dbus_notify_body(msg.body)
+                    if parsed is not None:
+                        loop.create_task(
+                            self.ingest_notification(
+                                parsed["app"],
+                                parsed["summary"],
+                                parsed["body"],
+                                urgency=parsed["urgency"],
+                                transient=parsed["transient"],
+                            )
+                        )
+                return True
+
+            await bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus.Monitoring",
+                    member="BecomeMonitor",
+                    signature="asu",
+                    body=[
+                        ["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"],
+                        0,
+                    ],
+                )
+            )
+            bus.add_message_handler(_on_message)
+            await stop.wait()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        finally:
+            if bus is not None:
+                try:
+                    bus.disconnect()
+                except Exception:
+                    pass
+
+    async def serve(self, stop_event: Optional[asyncio.Event] = None) -> None:
         await self.bus.start()
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, stop.set)
-            except NotImplementedError:
-                pass
+        stop = stop_event if stop_event is not None else asyncio.Event()
+        if stop_event is None:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, stop.set)
+                except NotImplementedError:
+                    pass
         dbus_task = asyncio.create_task(self._watch_dbus_notifications(stop))
         timeline_task: Optional[asyncio.Task[None]] = None
         if self.enable_timeline:
@@ -2071,11 +2278,6 @@ class SentinelDaemon:
                 self.timeline.stop()
             if timeline_task is not None:
                 timeline_task.cancel()
-            if self._dbus_proc is not None:
-                try:
-                    self._dbus_proc.terminate()
-                except Exception:
-                    pass
             self.flow_gate.close()
             await self.bus.stop()
 

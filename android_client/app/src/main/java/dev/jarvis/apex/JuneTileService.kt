@@ -8,7 +8,7 @@ import androidx.core.content.ContextCompat
 
 /**
  * Nothing OS Quick Settings Tile for June.
- * Active = Armed / Listening (Nothing OS highlighted state), Inactive = Paused.
+ * Active = Hands-free wake ON (local openWakeWord), Inactive = OFF (0% mic, no green dot).
  */
 class JuneTileService : TileService() {
 
@@ -19,37 +19,41 @@ class JuneTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val state = JuneState.current()
-        if (!state.serviceRunning) {
+        val nextEnabled = !JunePrefs.isHandsFreeEnabled(this)
+        JunePrefs.setHandsFreeEnabled(this, nextEnabled)
+        if (nextEnabled) {
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, JarvisWakeService::class.java)
+                    .setAction(JarvisWakeService.ACTION_RESUME)
             )
         } else {
-            startService(
-                Intent(this, JarvisWakeService::class.java)
-                    .setAction(JarvisWakeService.ACTION_TOGGLE_PAUSE)
-            )
+            val stopIntent = Intent(this, JarvisWakeService::class.java)
+                .setAction(JarvisWakeService.ACTION_PAUSE)
+            if (JuneState.current().serviceRunning) {
+                startService(stopIntent)
+            } else {
+                JuneState.updatePhase(VoicePhase.PAUSED)
+            }
         }
         syncTile()
     }
 
     private fun syncTile() {
         val tile = qsTile ?: return
+        val enabled = JunePrefs.isHandsFreeEnabled(this)
         val cur = JuneState.current()
-        val armed = cur.serviceRunning && cur.phase != VoicePhase.PAUSED
         tile.label = "June"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
-                !cur.serviceRunning -> "Stopped"
-                cur.phase == VoicePhase.PAUSED -> "Paused"
+                !enabled -> "Off"
                 cur.phase == VoicePhase.LISTENING -> "Listening"
                 cur.phase == VoicePhase.THINKING -> "Thinking"
                 cur.phase == VoicePhase.SPEAKING -> "Speaking"
                 else -> "Armed"
             }
         }
-        tile.state = if (armed) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()
     }
 }

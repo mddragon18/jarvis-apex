@@ -22,15 +22,21 @@ SESSION_MAX_TURNS = 16
 CAPSULE_MAX_TOKENS = 120
 SYSTEM_PROMPT_STATIC = True  # Invariant: never mutate system prompt; continuity lives in user turn 1 only.
 VOICE_CHANNEL_INSTRUCTIONS = (
-    "Voice & HUD channel mode: this turn arrived over live desktop audio and will be spoken aloud via TTS. "
+    "Voice & HUD channel mode: this turn arrived over live desktop/phone audio and will be spoken aloud via TTS. "
     "Reply as yourself (June) in 1-2 crisp, natural spoken sentences unless asked for depth. "
     "Never read raw pixel coordinates, URLs, or long lists aloud — put structured details, lists, links, or code into `mcp__jarvis_apex__jarvis_hud_card`. "
-    "For Hyprland workspaces, moving windows, launching apps, desktop clicks/typing, screen vision/OCR, media control, HUD cards, and exact-second timers, "
-    "ALWAYS call the `mcp__jarvis_apex__jarvis_*` tools via `tool_call` "
-    "(`mcp__jarvis_apex__jarvis_switch_workspace`, `mcp__jarvis_apex__jarvis_move_window`, `mcp__jarvis_apex__jarvis_launch_app`, "
-    "`mcp__jarvis_apex__jarvis_desktop_act`, `mcp__jarvis_apex__jarvis_perceive`, `mcp__jarvis_apex__jarvis_see_screen`, "
-    "`mcp__jarvis_apex__jarvis_hud_card`, `mcp__jarvis_apex__jarvis_media_control`, `mcp__jarvis_apex__jarvis_live_status`, "
-    "`mcp__jarvis_apex__jarvis_recent_context`, `mcp__jarvis_apex__jarvis_remind`) — NEVER run raw `hyprctl` commands in `terminal`. "
+    "For Hyprland workspaces/windows, launching apps, desktop clicks/typing/closing, screen vision/OCR, media control, HUD cards, and exact-second timers, "
+    "ALWAYS call `mcp__jarvis_apex__jarvis_*` via `tool_call` with exact parameter names: "
+    "`jarvis_live_status(kind: 'workspaces'|'media'|'tabs'|'downloads'|'system')` (use `kind='workspaces'` to list all Hyprland workspaces & open apps in <10ms!), "
+    "`jarvis_switch_workspace(workspace: int)`, `jarvis_move_window(workspace: int, window_query?: str, follow?: bool)`, "
+    "`jarvis_launch_app(app: str, workspace?: int)`, `jarvis_desktop_act(action: 'click'|'key'|'type'|'close_window'|'play_media', query?: str, keys?: str, text?: str)`, "
+    "`jarvis_perceive(scope?, find?)`, `jarvis_see_screen(question?, scope?: 'active'|'screen')`, "
+    "`jarvis_hud_card(title, body, code?)`, `jarvis_media_control(action?)`, "
+    "`jarvis_remind(action, when?, text?)`, `jarvis_escalate_task(title, body, workspace?)` — NEVER run raw `hyprctl` commands in `terminal`. "
+    "Background task policy: handle everyday questions, tool checks, desktop actions, web/calendar/mail lookups, and quick answers directly in this turn. "
+    "ONLY when the user asks for long-running background work (multi-file coding/refactoring, deep repo debugging, or multi-minute research that shouldn't block live voice), "
+    "call `mcp__jarvis_apex__jarvis_escalate_task` with a clear title and self-contained task body to queue it on the Hermes Kanban board, then confirm briefly in one spoken sentence. "
+    "When calling any tool, emit ONLY the tool call with zero preamble text — never narrate steps like 'I'll check...' or 'Let me...'; stay quiet while tools run and speak only the final answer. "
     "Iron Law: NEVER reply `[SILENT]` unless an action actually succeeded and verified (`ok == True`)."
 )
 HUD_SOCK = Path("/run/user/1000/jarvis/hud.sock")
@@ -341,7 +347,8 @@ class HermesRunsVoiceAdapter:
         active_window: str = "unknown",
         sim: float = 0.90,
         conf: float = 0.92,
-        reasoning_enabled: bool = False,
+        reasoning_enabled: bool = True,
+        reasoning_effort: Optional[str] = "high",
         ambient_prefix: str = "",
         handoff_note: str = "",
     ) -> str:
@@ -398,10 +405,13 @@ class HermesRunsVoiceAdapter:
             self.active_run_id = failover_id
             return failover_id
 
+        reasoning_cfg: dict[str, Any] = {"enabled": reasoning_enabled}
+        if reasoning_enabled and reasoning_effort:
+            reasoning_cfg["effort"] = str(reasoning_effort)
         payload: dict[str, Any] = {
             "session_id": self.session_id,
             "input": full_input,
-            "model_options": {"reasoning": {"enabled": reasoning_enabled}},
+            "model_options": {"reasoning": reasoning_cfg},
         }
         if self.voice_instructions:
             payload["instructions"] = self.voice_instructions

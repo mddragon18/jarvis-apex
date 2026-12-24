@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results[Manifest.permission.RECORD_AUDIO] == true) {
+        if (results[Manifest.permission.RECORD_AUDIO] == true && JunePrefs.isHandsFreeEnabled(this)) {
             startWakeService()
         }
     }
@@ -61,6 +61,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         refreshBatteryFlag()
+        if (!JunePrefs.isHandsFreeEnabled(this) && !JuneState.current().serviceRunning) {
+            JuneState.updatePhase(VoicePhase.PAUSED)
+        }
         ensurePermissionsAndStart()
 
         setContent {
@@ -117,7 +120,7 @@ class MainActivity : ComponentActivity() {
         }
         if (needed.isNotEmpty()) {
             permLauncher.launch(needed.toTypedArray())
-        } else {
+        } else if (JunePrefs.isHandsFreeEnabled(this)) {
             startWakeService()
         }
     }
@@ -126,43 +129,58 @@ class MainActivity : ComponentActivity() {
         ContextCompat.startForegroundService(
             this,
             Intent(this, JarvisWakeService::class.java)
+                .setAction(JarvisWakeService.ACTION_RESUME)
         )
     }
 
     private fun togglePause() {
-        if (!JuneState.current().serviceRunning) {
-            ensurePermissionsAndStart()
-            return
+        if (JunePrefs.isHandsFreeEnabled(this)) {
+            JunePrefs.setHandsFreeEnabled(this, false)
+            if (JuneState.current().serviceRunning) {
+                startService(
+                    Intent(this, JarvisWakeService::class.java)
+                        .setAction(JarvisWakeService.ACTION_PAUSE)
+                )
+            } else {
+                JuneState.updatePhase(VoicePhase.PAUSED)
+                JuneState.updateRms(-90f)
+            }
+        } else {
+            JunePrefs.setHandsFreeEnabled(this, true)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            } else {
+                startWakeService()
+            }
         }
-        startService(
-            Intent(this, JarvisWakeService::class.java)
-                .setAction(JarvisWakeService.ACTION_TOGGLE_PAUSE)
-        )
     }
 
     private fun handlePrimaryButton(ui: JuneUiState) {
-        if (!ui.serviceRunning) {
-            ensurePermissionsAndStart()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             return
         }
         when (ui.phase) {
             VoicePhase.LISTENING, VoicePhase.THINKING, VoicePhase.SPEAKING -> {
-                startService(
-                    Intent(this, JarvisWakeService::class.java)
-                        .setAction(JarvisWakeService.ACTION_STOP_SESSION)
-                )
+                if (ui.serviceRunning) {
+                    startService(
+                        Intent(this, JarvisWakeService::class.java)
+                            .setAction(JarvisWakeService.ACTION_STOP_SESSION)
+                    )
+                }
             }
-            VoicePhase.PAUSED -> {
-                startService(
-                    Intent(this, JarvisWakeService::class.java)
-                        .setAction(JarvisWakeService.ACTION_RESUME)
-                )
-            }
-            VoicePhase.IDLE -> {
-                startService(
-                    Intent(this, JarvisWakeService::class.java)
-                        .setAction(JarvisWakeService.ACTION_FORCE_WAKE)
-                )
+            VoicePhase.PAUSED, VoicePhase.IDLE -> {
+                val wakeIntent = Intent(this, JarvisWakeService::class.java)
+                    .setAction(JarvisWakeService.ACTION_FORCE_WAKE)
+                if (ui.serviceRunning) {
+                    startService(wakeIntent)
+                } else {
+                    ContextCompat.startForegroundService(this, wakeIntent)
+                }
             }
         }
     }

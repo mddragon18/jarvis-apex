@@ -616,9 +616,78 @@ def read_system_vitals() -> dict[str, Any]:
     }
 
 
+def read_workspaces() -> dict[str, Any]:
+    """Deterministic <10ms Hyprland workspace + window inventory via `hyprctl`."""
+    try:
+        active_ws = json.loads(
+            subprocess.check_output(["hyprctl", "activeworkspace", "-j"], timeout=0.6, text=True)
+        )
+        active_win = json.loads(
+            subprocess.check_output(["hyprctl", "activewindow", "-j"], timeout=0.6, text=True)
+        )
+        clients = json.loads(
+            subprocess.check_output(["hyprctl", "clients", "-j"], timeout=0.8, text=True)
+        )
+    except Exception as exc:
+        return {"ok": False, "kind": "workspaces", "error": f"hyprctl failed: {exc}", "workspaces": []}
+
+    active_ws_id = int((active_ws or {}).get("id") or 0)
+    active_addr = str((active_win or {}).get("address") or "")
+    by_ws: dict[str, dict[str, Any]] = {}
+    shadow_windows: list[dict[str, Any]] = []
+
+    for c in clients if isinstance(clients, list) else []:
+        if not isinstance(c, dict):
+            continue
+        ws = c.get("workspace") or {}
+        ws_id = int(ws.get("id") or 0)
+        ws_name = str(ws.get("name") or str(ws_id))
+        entry = {
+            "class": str(c.get("class") or c.get("initialClass") or "unknown"),
+            "title": str(c.get("title") or "")[:90],
+            "address": str(c.get("address") or ""),
+            "active": bool(active_addr and str(c.get("address") or "") == active_addr),
+        }
+        if ws_name.startswith("special:"):
+            shadow_windows.append({**entry, "workspace": ws_name})
+            continue
+        bucket = by_ws.setdefault(
+            ws_name,
+            {
+                "id": ws_id,
+                "name": ws_name,
+                "active": (ws_id == active_ws_id),
+                "windows": [],
+            },
+        )
+        bucket["windows"].append(entry)
+
+    workspaces = sorted(by_ws.values(), key=lambda w: (int(w["id"]), str(w["name"])))
+    summary_parts = []
+    for ws in workspaces:
+        apps = ", ".join(w["class"] for w in ws["windows"][:6]) or "empty"
+        mark = "*" if ws["active"] else ""
+        summary_parts.append(f"ws{ws['name']}{mark}: {apps}")
+    summary = " | ".join(summary_parts) if summary_parts else "No open windows."
+    return {
+        "ok": True,
+        "kind": "workspaces",
+        "active_workspace": active_ws_id,
+        "active_window": {
+            "class": str((active_win or {}).get("class") or ""),
+            "title": str((active_win or {}).get("title") or "")[:90],
+        },
+        "workspaces": workspaces,
+        "shadow_windows": shadow_windows,
+        "summary": summary,
+    }
+
+
 def get_live_status(kind: str = "downloads") -> dict[str, Any]:
     """Unified zero-OCR live status dispatcher for MCP tool `jarvis_live_status`."""
     k = (kind or "downloads").strip().lower()
+    if k in ("workspaces", "windows", "desktop", "apps"):
+        return read_workspaces()
     if k == "downloads":
         return read_all_downloads()
     if k == "media":
@@ -630,7 +699,10 @@ def get_live_status(kind: str = "downloads") -> dict[str, Any]:
         dls = read_all_downloads()
         vitals["active_downloads"] = dls["active_count"]
         return vitals
-    return {"ok": False, "error": f"Unknown status kind: {kind!r}. Use downloads|media|tabs|system."}
+    return {
+        "ok": False,
+        "error": f"Unknown status kind: {kind!r}. Use workspaces|downloads|media|tabs|system.",
+    }
 
 
 def format_ambient_native_summary(
