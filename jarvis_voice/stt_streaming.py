@@ -10,8 +10,10 @@ or `JARVIS_STT_ENGINE=moonshine`.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -30,7 +32,6 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-from jarvis_audio.stt_engine import MoonshineV2Engine, STTEngine
 from jarvis_audio.vocab_bias import clean_transcript, is_noise_artifact
 
 _WAKE_PREFIX_RE = re.compile(
@@ -224,7 +225,7 @@ class StreamingSTTProcessor(FrameProcessor):
         engine_mode: str = DEFAULT_STT_ENGINE,
         gemini_model: str = DEFAULT_GEMINI_STT_MODEL,
         deadline_s: float = DEFAULT_STT_DEADLINE_S,
-        fallback_engine: Optional[STTEngine] = None,
+        fallback_engine: Optional[Any] = None,
         on_interim_caption: Optional[Callable[[str, str], None]] = None,
         **kwargs: Any,
     ) -> None:
@@ -234,7 +235,7 @@ class StreamingSTTProcessor(FrameProcessor):
         self._deadline_s = float(deadline_s)
         self._api_key = _load_google_api_key()
         self._vocab: list[str] = list(DEFAULT_CUSTOM_VOCAB)
-        self._fallback: Optional[STTEngine] = fallback_engine
+        self._fallback: Optional[Any] = fallback_engine
         self._on_interim_caption = on_interim_caption
 
         # Active turn state
@@ -265,8 +266,36 @@ class StreamingSTTProcessor(FrameProcessor):
                 except Exception:
                     pass
 
-    def _get_fallback(self) -> STTEngine:
+    async def _run_isolated_moonshine(self, pcm: bytes) -> tuple[str, float, str]:
+        """Run local Moonshine fallback in a short-lived subprocess so ORT/Moonshine pin 0 MB in jarvis_voice."""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "jarvis_audio.moonshine_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(pcm), timeout=10.0)
+            data = json.loads(stdout.decode("utf-8", errors="replace").strip() or "{}")
+            return (
+                str(data.get("text") or ""),
+                float(data.get("confidence", 0.0)),
+                str(data.get("engine") or "moonshine-small_streaming"),
+            )
+        except Exception as exc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            print(f"[jarvis-voice:stt] isolated moonshine fallback error: {exc}", flush=True)
+            return "", 0.0, "moonshine-failed"
+
+    def _get_fallback(self) -> Any:
         if self._fallback is None:
+            from jarvis_audio.stt_engine import MoonshineV2Engine
+
             self._fallback = MoonshineV2Engine(arch_name="small_streaming")
             self._fallback.refresh_keyterms(self._vocab[:64])
         return self._fallback
@@ -331,11 +360,14 @@ class StreamingSTTProcessor(FrameProcessor):
                 raw_text = ""
 
         if not raw_text:
-            fb = self._get_fallback()
-            res = await asyncio.to_thread(fb.transcribe_pcm16, pcm, 16000)
-            raw_text = res.text
-            conf = res.confidence
-            engine_used = res.engine
+            if self._fallback is not None or self._engine_mode == "moonshine":
+                fb = self._get_fallback()
+                res = await asyncio.to_thread(fb.transcribe_pcm16, pcm, 16000)
+                raw_text = res.text
+                conf = res.confidence
+                engine_used = res.engine
+            else:
+                raw_text, conf, engine_used = await self._run_isolated_moonshine(pcm)
 
         stt_ms = (time.perf_counter() - t0) * 1000.0
         cleaned = clean_transcript(strip_wake_prefix(raw_text)).strip()

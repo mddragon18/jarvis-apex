@@ -31,7 +31,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from jarvis_audio.earcons import PersistentAudioPlayer, build_earcons, make_thinking_pulse
 from jarvis_audio.phonon_tts import PhononTTS, ProsodicChunker, sanitize_for_speech
 from jarvis_brain.hermes_runs_adapter import HermesRunsVoiceAdapter, is_halt_utterance
-from jarvis_brain.local_voice_session import (
+from jarvis_voice.helpers import (
     _active_window_class,
     _friendly_reflex_label,
     _friendly_tool_label,
@@ -349,7 +349,8 @@ class HermesLLMProcessor(FrameProcessor):
 
             if card_offload:
                 card = build_smart_card_payload(clean_reply, user_text=clean)
-                self._hud(card)
+                if card is not None:
+                    self._hud(card)
                 lead = extract_spoken_lead_in(clean_reply)
                 if not streamed_started:
                     self._lock.set_state(device_id, "speaking")

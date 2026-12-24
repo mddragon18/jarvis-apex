@@ -1,12 +1,16 @@
-"""Unified `jarvis-voice` daemon built on Pipecat 1.19 + Smart Turn v3.
+"""Unified lean `jarvis-voice` brain backed by native C++20 `june-audio`.
 
-Consolidates what used to be 5 separate Python daemons into ONE clean asyncio service:
-  1. Pipecat voice pipeline (OpenWakeWord -> Silero + Smart Turn v3 -> Streaming STT -> Hermes `high` -> Phonon TTS -> AudioSink)
-  2. Local PipeWire mic feeder + sink hot-swap + auto-ducker
-  3. Android phone WebSocket server (`ws://0.0.0.0:8651/ws/voice`, `/health`)
-  4. Embedded multi-device wake arbiter (`http://0.0.0.0:8650/wake/claim`, `/health`) sharing `DeviceSessionLock`
-  5. `/run/user/1000/jarvis/wake.sock` UNIX control socket (Hyprland SUPER+ALT+V + Quickshell HUD)
-  6. Optional in-process Sentinel (`events.sock` + Kanban + D-Bus + Reminders) & Hardware Panic override
+Architecture:
+  - Native C++20 `june-audio` (`jarvis-audio.service`, ~50-80 MB RSS, <1.5% idle CPU):
+      libpipewire-0.3 duplex I/O + WebRTC AEC3 + DeskMicPreAmp + single shared ORT runtime
+      (Silero VAD v5 + OpenWakeWord `hey_june` + C++20 Whisper Log-Mel + Smart Turn v3.2 + 180s PCM ring)
+  - Lean Python `jarvis-voice` (`jarvis-edge.service`, ~140 MB RSS, ~0% idle CPU):
+      Pipecat async orchestration bus (Streaming Gemini STT -> Hermes `high` -> Phonon 31M TTS -> NativeAudioPlayer),
+      Android phone WebSocket (`ws://0.0.0.0:8651/ws/voice`, `/health`),
+      embedded `:8650` wake arbiter, `/run/user/1000/jarvis/wake.sock`,
+      embedded Sentinel (`events.sock`/Kanban/D-Bus/Reminders), and Hardware Panic override.
+  - ZERO `onnxruntime`, `openwakeword`, `sherpa_onnx`, `moonshine_voice`, `livekit`, `cv2`, or `pw-cat`
+    subprocesses loaded in this Python process.
 """
 from __future__ import annotations
 
@@ -15,20 +19,33 @@ import asyncio
 import json
 import os
 import signal
-import time
 from pathlib import Path
 from typing import Any, Optional
 
 from aiohttp import WSMsgType, web
-from pipecat.frames.frames import EndFrame
+from pipecat.frames.frames import (
+    EndFrame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 
 from jarvis_audio.pipewire_duck import PipeWireDucker, watch_default_sink_changes
 from jarvis_audio.vocab_bias import collect_dynamic_keyterms
-from jarvis_audio.wake_arbiter import select_pipewire_capture_node
 from jarvis_skydive.human_override import send_hud
+from jarvis_voice.helpers import select_pipewire_capture_node
+from jarvis_voice.native_audio_client import (
+    DEFAULT_AUDIO_SOCK,
+    BargeInEvent,
+    NativeAudioClient,
+    NativeAudioPlayer,
+    TurnCompleteEvent,
+    WakeEvent,
+)
 from jarvis_voice.pipeline import (
     AudioSinkProcessor,
     HermesLLMProcessor,
@@ -36,8 +53,7 @@ from jarvis_voice.pipeline import (
     TextTurnFrame,
 )
 from jarvis_voice.session_lock import DeviceSessionLock, RemoteDeviceChannel
-from jarvis_voice.stt_streaming import StreamingSTTProcessor
-from jarvis_voice.turn_gate import FRAME_BYTES, PhoneSmartTurnSession, SmartTurnGateProcessor
+from jarvis_voice.stt_streaming import StreamingSTTProcessor, TurnContextFrame
 
 WAKE_SOCK = Path("/run/user/1000/jarvis/wake.sock")
 WS_HOST = os.environ.get("JARVIS_WS_HOST", "0.0.0.0")
@@ -47,7 +63,7 @@ ARBITER_PORT = int(os.environ.get("JARVIS_ARBITER_PORT", "8650"))
 
 
 class JarvisVoiceDaemon:
-    """Single unified Pipecat voice harness for desktop + Android phone."""
+    """Unified lean voice brain coordinating native C++20 `june-audio`, Hermes, and Android phone WS."""
 
     def __init__(
         self,
@@ -57,6 +73,7 @@ class JarvisVoiceDaemon:
         ws_port: int = WS_PORT,
         arbiter_host: str = ARBITER_HOST,
         arbiter_port: int = ARBITER_PORT,
+        audio_sock: Path | str = DEFAULT_AUDIO_SOCK,
         embed_sentinel: bool = True,
         embed_panic: bool = True,
     ) -> None:
@@ -65,23 +82,43 @@ class JarvisVoiceDaemon:
         self.ws_port = ws_port
         self.arbiter_host = arbiter_host
         self.arbiter_port = arbiter_port
+        self.audio_sock = Path(audio_sock)
         self.embed_sentinel = embed_sentinel
         self.embed_panic = embed_panic
 
-        self.lock = DeviceSessionLock(local_device_id=device_id)
-        self.ducker = PipeWireDucker()
         self._stop_event = asyncio.Event()
+        self._followup_expiry_task: Optional[asyncio.Task] = None
+        self.ducker = PipeWireDucker()
 
-        node_name, has_aec = select_pipewire_capture_node()
+        # Remote Android phone channel registry (channel_id >= 1)
+        self._next_ch_id = 1
+        self._phone_ch_to_dev: dict[int, str] = {}
+        self._phone_ch_active: dict[int, bool] = {}
+
+        self.lock = DeviceSessionLock(local_device_id=device_id, on_change=self._on_lock_change)
+
+        node_name, has_ext_aec = select_pipewire_capture_node()
         self._node_name = node_name
-        self._has_aec = has_aec
-        self._active_pw_proc: Optional[asyncio.subprocess.Process] = None
-        self._sink_switched = False
+        self._has_ext_aec = has_ext_aec
 
-        # Build Pipecat pipeline processors
+        # Native C++20 june-audio IPC client + PipeWire/AEC3-backed player
+        self.audio = NativeAudioClient(
+            self.audio_sock,
+            on_wake=self._on_native_wake,
+            on_audio_frame=self._on_native_audio_frame,
+            on_turn_complete=self._on_native_turn_complete,
+            on_barge_in=self._on_native_barge_in,
+            on_waveform=self._on_native_waveform,
+            on_capture_aborted=self._on_native_capture_aborted,
+            on_connected=self._on_native_connected,
+        )
+        self.native_player = NativeAudioPlayer(self.audio, sample_rate=24000)
+
+        # Build lean Pipecat orchestration pipeline (zero local ONNX in Python)
         self.sink = AudioSinkProcessor(
             device_id=device_id,
             session_lock=self.lock,
+            player=self.native_player,
             on_hud_event=send_hud,
         )
         self.tts = PhononTTSProcessor()
@@ -99,16 +136,8 @@ class JarvisVoiceDaemon:
                 asyncio.create_task(ch.send_json({"phase": "listening", "transcript": text}))
 
         self.stt = StreamingSTTProcessor(on_interim_caption=_on_interim)
-        self.turn_gate = SmartTurnGateProcessor(
-            device_id=device_id,
-            session_lock=self.lock,
-            speaker_echo_guard=not has_aec,
-            on_hud_event=send_hud,
-            on_play_earcon=self.sink.play_earcon,
-            on_duck=lambda active: asyncio.create_task(self.ducker.duck() if active else self.ducker.restore()),
-        )
 
-        self.pipeline = Pipeline([self.turn_gate, self.stt, self.llm, self.tts, self.sink])
+        self.pipeline = Pipeline([self.stt, self.llm, self.tts, self.sink])
         self.task = PipelineTask(
             self.pipeline,
             params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000, enable_metrics=False),
@@ -119,20 +148,126 @@ class JarvisVoiceDaemon:
         self.runner: Optional[PipelineRunner] = None
 
     # ------------------------------------------------------------------
+    # Lock <-> Native C++20 june-audio State Mirroring
+    # ------------------------------------------------------------------
+    def _on_lock_change(self, owner: Optional[str], state: str, followup_ms: int) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        if self._followup_expiry_task is not None and not self._followup_expiry_task.done():
+            self._followup_expiry_task.cancel()
+            self._followup_expiry_task = None
+
+        if owner and self.lock.is_remote(owner) and state != "idle":
+            native_state = "remote_busy"
+            native_fu_ms = 0
+        else:
+            native_state = state
+            native_fu_ms = followup_ms
+
+        loop.create_task(self.audio.set_state(native_state, native_fu_ms))
+
+        if state == "followup" and followup_ms > 0:
+            async def _expire() -> None:
+                try:
+                    await asyncio.sleep(followup_ms / 1000.0 + 0.08)
+                    prev_owner = self.lock.owner
+                    self.lock._expire_if_needed()
+                    if self.lock.state == "idle":
+                        if prev_owner == self.device_id or prev_owner == "hud":
+                            send_hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
+                except asyncio.CancelledError:
+                    return
+
+            self._followup_expiry_task = loop.create_task(_expire(), name="followup-expiry")
+
+    async def _on_native_connected(self) -> None:
+        await self.audio.set_capture_node(self._node_name, self._has_ext_aec)
+        snap = self.lock.snapshot()
+        self._on_lock_change(snap["owner"], snap["state"], snap["followup_remaining_ms"])
+
+    # ------------------------------------------------------------------
+    # Native C++20 june-audio Upstream Event Handlers
+    # ------------------------------------------------------------------
+    async def _on_native_wake(self, ev: WakeEvent) -> None:
+        if not self.lock.acquire(self.device_id, state="listening", force=ev.forced or ev.followup):
+            return
+        if not ev.followup:
+            self.sink.play_earcon("wake")
+        asyncio.create_task(self.ducker.duck())
+        send_hud({"type": "island", "active": True, "mode": "listening", "text": "Listening", "followup_ms": 0})
+        await self.task.queue_frame(
+            TurnContextFrame(device_id=self.device_id, forced=ev.forced, in_followup=ev.followup)
+        )
+        await self.task.queue_frame(UserStartedSpeakingFrame())
+
+    async def _on_native_audio_frame(self, channel_id: int, pcm16: bytes) -> None:
+        if pcm16:
+            await self.task.queue_frame(InputAudioRawFrame(audio=pcm16, sample_rate=16000, num_channels=1))
+
+    async def _on_native_turn_complete(self, ev: TurnCompleteEvent) -> None:
+        if ev.channel_id == 0:
+            dev = self.device_id
+            asyncio.create_task(self.ducker.restore())
+        else:
+            dev = self._phone_ch_to_dev.get(ev.channel_id, "android")
+            self._phone_ch_active[ev.channel_id] = False
+            ch = self.lock.get_channel(dev)
+            if ch is not None:
+                try:
+                    await ch.send_json({"phase": "thinking"})
+                except Exception:
+                    pass
+
+        print(
+            f"[jarvis-voice:{dev}] native_turn_done reason={ev.reason} "
+            f"voiced={ev.voiced_ms:.0f}ms prob={ev.smart_turn_prob:.2f} st={ev.smart_turn_ms:.1f}ms",
+            flush=True,
+        )
+        self.lock.set_state(dev, "processing")
+        await self.task.queue_frame(
+            TurnContextFrame(
+                device_id=dev,
+                forced=ev.forced,
+                in_followup=ev.followup,
+                voiced_ms=ev.voiced_ms,
+            )
+        )
+        await self.task.queue_frame(UserStoppedSpeakingFrame())
+
+    async def _on_native_barge_in(self, ev: BargeInEvent) -> None:
+        print(f"[jarvis-voice:{self.device_id}] BARGE-IN raw={ev.raw_db:.1f}dB vad={ev.vad_conf:.2f}", flush=True)
+        await self.task.queue_frame(InterruptionFrame())
+
+    def _on_native_waveform(self, level: float) -> None:
+        send_hud({"type": "waveform", "level": round(level, 3)})
+
+    async def _on_native_capture_aborted(self, channel_id: int, reason: str) -> None:
+        if channel_id == 0:
+            asyncio.create_task(self.ducker.restore())
+            self.lock.release(self.device_id)
+            send_hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
+            await self.task.queue_frame(InterruptionFrame())
+
+    # ------------------------------------------------------------------
     # HTTP / WebSocket Servers (:8651 phone voice + :8650 arbiter compat)
     # ------------------------------------------------------------------
     def create_ws_app(self) -> web.Application:
         app = web.Application()
 
         async def _health(_req: web.Request) -> web.Response:
+            native_stats = await self.audio.ping(timeout=0.5) if self.audio.connected else {"ok": False}
             return web.json_response(
                 {
                     "ok": True,
-                    "service": "jarvis-voice-pipecat",
+                    "service": "jarvis-voice-native-cpp20",
                     "device_id": self.device_id,
                     "sample_rate_in": 16000,
                     "sample_rate_out": 24000,
                     "session_lock": self.lock.snapshot(),
+                    "audio_engine": native_stats,
                 }
             )
 
@@ -140,7 +275,11 @@ class JarvisVoiceDaemon:
             ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=4 * 1024 * 1024)
             await ws.prepare(request)
             dev_id = (request.query.get("device_id") or "android").strip() or "android"
-            print(f"[jarvis-voice:ws] Connected client={dev_id} remote={request.remote}", flush=True)
+            ch_id = self._next_ch_id
+            self._next_ch_id += 1
+            self._phone_ch_to_dev[ch_id] = dev_id
+            self._phone_ch_active[ch_id] = False
+            print(f"[jarvis-voice:ws] Connected client={dev_id} ch={ch_id} remote={request.remote}", flush=True)
 
             async def _send_json(payload: dict[str, Any]) -> None:
                 if not ws.closed:
@@ -151,14 +290,17 @@ class JarvisVoiceDaemon:
                     await ws.send_bytes(pcm24)
 
             self.lock.register_channel(RemoteDeviceChannel(dev_id, _send_json, _send_pcm24))
-            phone_turn = PhoneSmartTurnSession(
-                device_id=dev_id,
-                session_lock=self.lock,
-                push_frame_fn=self.task.queue_frame,
-                on_hud_event=send_hud,
-            )
-
             await _send_json({"type": "ready", "phase": "ready", "device_id": dev_id, "sample_rate_out": 24000})
+
+            async def _start_phone_turn(*, in_followup: bool) -> None:
+                if self.lock.state in ("processing", "speaking") or self._phone_ch_active.get(ch_id):
+                    await self.task.queue_frame(InterruptionFrame())
+                self.lock.acquire(dev_id, state="listening", force=True)
+                self._phone_ch_active[ch_id] = True
+                send_hud({"type": "island", "active": True, "mode": "listening", "text": "Listening", "followup_ms": 0})
+                await self.audio.phone_start(ch_id, in_followup=in_followup)
+                await self.task.queue_frame(TurnContextFrame(device_id=dev_id, forced=False, in_followup=in_followup))
+                await self.task.queue_frame(UserStartedSpeakingFrame())
 
             try:
                 async for msg in ws:
@@ -175,13 +317,16 @@ class JarvisVoiceDaemon:
                             if new_id and new_id != dev_id:
                                 self.lock.unregister_channel(dev_id)
                                 dev_id = new_id
-                                phone_turn.device_id = dev_id
+                                self._phone_ch_to_dev[ch_id] = dev_id
                                 self.lock.register_channel(RemoteDeviceChannel(dev_id, _send_json, _send_pcm24))
                         if mtype == "ping" or data.get("ping"):
                             await _send_json({"type": "pong", "pong": True})
                             continue
                         if mtype in ("stop", "cancel") or data.get("cancel") or data.get("stop"):
-                            await phone_turn.cancel()
+                            self._phone_ch_active[ch_id] = False
+                            await self.audio.phone_cancel(ch_id)
+                            await self.task.queue_frame(InterruptionFrame())
+                            self.lock.release(dev_id)
                             await _send_json({"phase": "idle"})
                             continue
                         if mtype == "text" or data.get("text"):
@@ -189,20 +334,34 @@ class JarvisVoiceDaemon:
                             continue
                         if mtype in ("turn_start", "start", "wake") or data.get("wake") or data.get("start"):
                             in_fu = bool(data.get("followup", False)) or str(data.get("source") or "") == "followup"
-                            await phone_turn.start_turn(in_followup=in_fu, force=True)
+                            await _start_phone_turn(in_followup=in_fu)
                             await _send_json({"phase": "listening"})
                             continue
                         if mtype in ("turn_end", "eou", "end_audio") or data.get("eou") or data.get("end_audio"):
-                            await phone_turn.finish_turn("client_eou")
+                            if self._phone_ch_active.get(ch_id):
+                                self._phone_ch_active[ch_id] = False
+                                await self.audio.phone_end(ch_id)
                             continue
                     elif msg.type == WSMsgType.BINARY:
-                        if msg.data:
-                            await phone_turn.feed_pcm16(msg.data)
+                        if not msg.data:
+                            continue
+                        if not self._phone_ch_active.get(ch_id):
+                            # Drop trailing PCM packets arriving after Smart Turn closed while processing/speaking
+                            if self.lock.owner == dev_id and self.lock.state in ("processing", "speaking"):
+                                continue
+                            if self.lock.owner == dev_id and self.lock.state == "followup":
+                                await _start_phone_turn(in_followup=True)
+                            else:
+                                continue
+                        await self.audio.phone_feed_pcm16(ch_id, msg.data)
                     elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
                         break
             finally:
+                self._phone_ch_active.pop(ch_id, None)
+                self._phone_ch_to_dev.pop(ch_id, None)
+                await self.audio.phone_cancel(ch_id)
                 self.lock.unregister_channel(dev_id)
-                print(f"[jarvis-voice:ws] Disconnected client={dev_id}", flush=True)
+                print(f"[jarvis-voice:ws] Disconnected client={dev_id} ch={ch_id}", flush=True)
             return ws
 
         app.router.add_get("/health", _health)
@@ -257,7 +416,11 @@ class JarvisVoiceDaemon:
                 msg = {}
 
             if msg.get("dismiss") or msg.get("stop"):
-                await self.turn_gate.dismiss()
+                await self.audio.dismiss()
+                await self.task.queue_frame(InterruptionFrame())
+                asyncio.create_task(self.ducker.restore())
+                self.lock.release(self.device_id)
+                send_hud({"type": "island", "active": False, "mode": "idle", "text": "", "followup_ms": 0})
                 await _reply({"ok": True, "dismissed": True})
                 return
 
@@ -269,10 +432,12 @@ class JarvisVoiceDaemon:
                 return
 
             if msg.get("request_status"):
+                native_stats = await self.audio.ping(timeout=0.5) if self.audio.connected else {"ok": False}
                 meta = {
                     "type": "status_meta",
                     "quiet_mode": self.llm.quiet_mode,
                     "lock": self.lock.snapshot(),
+                    "audio_engine": native_stats,
                 }
                 send_hud(meta)
                 await _reply({"ok": True, "status_meta": meta})
@@ -290,12 +455,14 @@ class JarvisVoiceDaemon:
                 if txt and not self.llm.quiet_mode:
                     pcm = await asyncio.to_thread(self.tts._tts.synth_pcm16, txt)
                     if pcm:
-                        self.sink.player.enqueue(pcm)
+                        await self.audio.play_pcm24(pcm)
                 await _reply({"ok": True})
                 return
 
             if msg.get("force"):
-                await self.turn_gate.trigger_forced_capture()
+                if self.lock.state in ("processing", "speaking"):
+                    await self.task.queue_frame(InterruptionFrame())
+                await self.audio.force_capture()
                 await _reply({"ok": True, "grant": True})
                 return
 
@@ -313,52 +480,8 @@ class JarvisVoiceDaemon:
                 pass
 
     # ------------------------------------------------------------------
-    # Local PipeWire Desktop Mic Capture Loop
+    # Background Loops
     # ------------------------------------------------------------------
-    async def _mic_loop(self) -> None:
-        while not self._stop_event.is_set():
-            pw_cmd = [
-                "pw-cat",
-                "--record",
-                "--raw",
-                "--target",
-                self._node_name,
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                "-",
-            ]
-            self._sink_switched = False
-            proc = await asyncio.create_subprocess_exec(
-                *pw_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            self._active_pw_proc = proc
-            assert proc.stdout is not None
-            try:
-                while not self._stop_event.is_set():
-                    raw_32ms = await proc.stdout.readexactly(FRAME_BYTES)
-                    await self.turn_gate.process_local_pcm_frame(raw_32ms)
-            except (asyncio.IncompleteReadError, OSError):
-                if not self._sink_switched and not self._stop_event.is_set():
-                    await asyncio.sleep(0.5)
-            except asyncio.CancelledError:
-                break
-            finally:
-                self._active_pw_proc = None
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
     async def _vocab_refresh_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -372,17 +495,11 @@ class JarvisVoiceDaemon:
             except asyncio.TimeoutError:
                 continue
 
-    async def _on_sink_change(self, new_node: str, new_aec: bool) -> None:
+    async def _on_sink_change(self, new_node: str, new_ext_aec: bool) -> None:
         self._node_name = new_node
-        self._has_aec = new_aec
-        self.turn_gate._speaker_echo_guard = not new_aec
-        self._sink_switched = True
-        proc = self._active_pw_proc
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        self._has_ext_aec = new_ext_aec
+        if self.audio.connected:
+            await self.audio.set_capture_node(new_node, new_ext_aec)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -397,6 +514,10 @@ class JarvisVoiceDaemon:
         unix_server = await asyncio.start_unix_server(self._handle_wake_sock, path=str(WAKE_SOCK))
         os.chmod(WAKE_SOCK, 0o600)
 
+        self.audio.start()
+        connected = await self.audio.wait_connected(timeout=4.0)
+        native_stats = await self.audio.ping(timeout=1.0) if connected else {"ok": False}
+
         ws_runner = web.AppRunner(self.create_ws_app(), access_log=None)
         await ws_runner.setup()
         ws_site = web.TCPSite(ws_runner, self.ws_host, self.ws_port)
@@ -408,8 +529,8 @@ class JarvisVoiceDaemon:
         await arb_site.start()
 
         print(
-            f"[jarvis-voice] Pipecat 1.19 + SmartTurnV3 ready | device={self.device_id} "
-            f"wake={self.turn_gate.wake_loaded} capture={self._node_name} (aec={self._has_aec}) | "
+            f"[jarvis-voice] Native C++20 june-audio + Lean Brain ready | device={self.device_id} "
+            f"native_connected={connected} aec3={native_stats.get('aec3')} "
             f"ws=ws://{self.ws_host}:{self.ws_port}/ws/voice | arbiter=:{self.arbiter_port}",
             flush=True,
         )
@@ -417,16 +538,12 @@ class JarvisVoiceDaemon:
         self.runner = PipelineRunner(handle_sigint=False)
         tasks: list[asyncio.Task] = [
             asyncio.create_task(self.runner.run(self.task), name="pipecat-pipeline"),
-            asyncio.create_task(self._mic_loop(), name="desktop-mic"),
             asyncio.create_task(self._vocab_refresh_loop(), name="vocab-refresh"),
-        ]
-
-        tasks.append(
             asyncio.create_task(
                 watch_default_sink_changes(self._on_sink_change, stop_event=self._stop_event),
                 name="sink-hotswap",
-            )
-        )
+            ),
+        ]
 
         if self.embed_sentinel:
             async def _run_sentinel() -> None:
@@ -463,22 +580,23 @@ class JarvisVoiceDaemon:
             if not t.done():
                 t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.audio.close()
         unix_server.close()
         await unix_server.wait_closed()
         WAKE_SOCK.unlink(missing_ok=True)
         await ws_runner.cleanup()
         await arb_runner.cleanup()
         await self.llm.hermes.aclose()
-        self.sink.player.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Jarvis Apex Unified Pipecat Voice Daemon")
+    parser = argparse.ArgumentParser(description="Jarvis Apex Lean Voice Brain (C++20 june-audio backed)")
     parser.add_argument("--device-id", default=os.environ.get("JARVIS_DEVICE_ID", "serpent"))
     parser.add_argument("--ws-host", default=WS_HOST)
     parser.add_argument("--ws-port", type=int, default=WS_PORT)
     parser.add_argument("--arbiter-host", default=ARBITER_HOST)
     parser.add_argument("--arbiter-port", type=int, default=ARBITER_PORT)
+    parser.add_argument("--audio-sock", default=str(DEFAULT_AUDIO_SOCK))
     parser.add_argument("--no-sentinel", action="store_true")
     parser.add_argument("--no-panic", action="store_true")
     args = parser.parse_args()
@@ -489,6 +607,7 @@ def main() -> None:
         ws_port=args.ws_port,
         arbiter_host=args.arbiter_host,
         arbiter_port=args.arbiter_port,
+        audio_sock=args.audio_sock,
         embed_sentinel=not args.no_sentinel,
         embed_panic=not args.no_panic,
     )

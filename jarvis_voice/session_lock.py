@@ -22,7 +22,11 @@ class RemoteDeviceChannel:
 class DeviceSessionLock:
     """Coordinates exclusive voice ownership across desktop (`serpent`) and remote WS clients."""
 
-    def __init__(self, local_device_id: str = "serpent") -> None:
+    def __init__(
+        self,
+        local_device_id: str = "serpent",
+        on_change: Optional[Callable[[Optional[str], str, int], None]] = None,
+    ) -> None:
         self.local_device_id = local_device_id
         self.owner: Optional[str] = None
         self.state: str = "idle"  # idle | listening | processing | speaking | followup
@@ -30,6 +34,16 @@ class DeviceSessionLock:
         self.updated_at: float = 0.0
         self.turn_seq: int = 0
         self._channels: dict[str, RemoteDeviceChannel] = {}
+        self._on_change = on_change
+
+    def _notify(self) -> None:
+        if self._on_change is None:
+            return
+        rem_ms = max(0, int((self.followup_until - time.monotonic()) * 1000)) if self.state == "followup" else 0
+        try:
+            self._on_change(self.owner, self.state, rem_ms)
+        except Exception:
+            pass
 
     def register_channel(self, channel: RemoteDeviceChannel) -> None:
         self._channels[channel.device_id] = channel
@@ -52,6 +66,7 @@ class DeviceSessionLock:
             self.state = "idle"
             self.followup_until = 0.0
             self.updated_at = t
+            self._notify()
 
     def can_acquire(self, device_id: str, *, force: bool = False, now: Optional[float] = None) -> bool:
         """Return True if `device_id` may take the voice floor right now."""
@@ -74,6 +89,7 @@ class DeviceSessionLock:
         self.followup_until = 0.0
         self.updated_at = now
         self.turn_seq += 1
+        self._notify()
         return True
 
     def set_state(self, device_id: str, state: str, *, followup_sec: float = 0.0) -> None:
@@ -86,11 +102,13 @@ class DeviceSessionLock:
                 self.state = "idle"
                 self.followup_until = 0.0
                 self.updated_at = now
+                self._notify()
             return
         self.owner = device_id
         self.state = state
         self.followup_until = (now + followup_sec) if (state == "followup" and followup_sec > 0.0) else 0.0
         self.updated_at = now
+        self._notify()
 
     def release(self, device_id: Optional[str] = None) -> None:
         if device_id is None or self.owner == device_id:
@@ -98,6 +116,7 @@ class DeviceSessionLock:
             self.state = "idle"
             self.followup_until = 0.0
             self.updated_at = time.monotonic()
+            self._notify()
 
     def is_remote_busy(self, now: Optional[float] = None) -> bool:
         """True whenever a remote client owns any active phase (listening/processing/speaking/followup)."""

@@ -1,6 +1,7 @@
 [Unit]
-Description=Jarvis Apex Unified Pipecat Voice Daemon (serpent + :8651 WS + :8650 Arbiter + Sentinel + Panic)
-After=pipewire.service hermes-gateway.service
+Description=Jarvis Apex Lean Voice Brain (C++20 june-audio + :8651 WS + :8650 Arbiter + Sentinel + Panic)
+After=pipewire.service hermes-gateway.service jarvis-audio.service
+Wants=jarvis-audio.service
 
 [Service]
 Type=simple
@@ -13,7 +14,7 @@ Restart=on-failure
 RestartSec=2
 CPUAffinity=12-15
 Nice=-5
-MemoryMax=1200M
+MemoryMax=900M
 MemorySwapMax=0
 
 [Install]

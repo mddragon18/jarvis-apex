@@ -12,3 +12,4 @@ android_client/local.properties
 *.wav
 *.env
 *.sqlite*
+native/june_audio/build/
