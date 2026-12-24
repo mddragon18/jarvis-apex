@@ -100,11 +100,11 @@ class JarvisVoiceDaemon:
         node_name, has_ext_aec = select_pipewire_capture_node()
         self._node_name = node_name
         self._has_ext_aec = has_ext_aec
-        self._earbuds_only_speech = os.environ.get("JARVIS_EARBUDS_ONLY_SPEECH", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
+        self._earbuds_only_speech = os.environ.get("JARVIS_EARBUDS_ONLY_SPEECH", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
         self._manual_quiet_mode = False
         self._headphones_connected = is_headphone_sink_active()
